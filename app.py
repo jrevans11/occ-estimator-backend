@@ -31,6 +31,8 @@ import ballpark
 # estimate_closing_job() and estimate_general_job() (restored Oct 26 2026 —
 # it had been dark since the Aug 19 2026 app.py rebuild).
 import feedback_loop
+# Close-rate tracking (Dec 2026): Scope Type / Scope Tags on new leads. See scope_tagging.py.
+import scope_tagging
 # PM pilot (Nov 30 2026): nightly pull of Lexi's and Megan's Granola notes
 # onto their jobs as internal Daily Logs. See granola_pm_notes.py.
 import granola_pm_notes
@@ -534,6 +536,16 @@ def anthropic_messages_request(payload, timeout, beta=None):
 def anthropic_response_text(result):
     """Concatenate the text blocks of a Messages API response."""
     return "".join(block.get("text", "") for block in result.get("content", []))
+
+
+def scope_tag_ask_claude(prompt):
+    """One short Claude call for scope_tagging (Scope Type / Scope Tags on new leads)."""
+    result = anthropic_messages_request({
+        "model": os.environ.get("SCOPE_TAG_MODEL", CLAUDE_MODEL),
+        "max_tokens": 200,
+        "messages": [{"role": "user", "content": prompt}],
+    }, timeout=30)
+    return anthropic_response_text(result)
 
 
 # ── Dynamic pricing ───────────────────────────────────────────────────────────
@@ -3006,6 +3018,10 @@ def create_job(cfg):
     if cfg.get("notes_text"):
         log_internal_note(job_id, cfg["notes_text"])
     attach_files(job_id, cfg.get("file_urls", []))
+    # Close-rate tracking: fill Scope Type / Scope Tags from the inquiry. Never raises.
+    scope_tagging.auto_tag_job(jobtread_query, job_id, cfg.get("job_type", ""),
+                               cfg.get("notes_text", ""), ask_claude=scope_tag_ask_claude,
+                               source="web form")
     return job_id
 
 
@@ -3083,6 +3099,9 @@ def estimate_closing_job(job_id, addendum_pdf_bytes, inspection_pdf_bytes,
 
     # Generation Spec §5 — trailing exclusions group, always last.
     v2.add_not_included_group(job_id, estimate, jobtread_query)
+
+    # Close-rate tracking: add the estimate's trades to Scope Tags. Never raises.
+    scope_tagging.tag_from_estimate(jobtread_query, job_id, estimate)
 
     # Save the untouched estimate for the feedback loop. Never raises.
     feedback_loop.capture_baseline_from_job(jobtread_query, job_id, run_started)
@@ -4430,6 +4449,9 @@ class Handler(BaseHTTPRequestHandler):
                 process_sales_tool_closing_estimate(body)
             elif path == "/sales-tool-general-estimate":
                 process_sales_tool_general_estimate(body)
+            elif path == "/auto-scope-tag":
+                # Sales Lead Tool, when Scope Type was left blank: {"job_id", "job_type", "text"}
+                scope_tagging.handle_auto_scope_tag(body, jobtread_query, ask_claude=scope_tag_ask_claude)
             else:
                 # Default = closing repairs Wufoo form
                 self._process(body)
