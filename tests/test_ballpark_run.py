@@ -149,6 +149,48 @@ class RunTests(unittest.TestCase):
         s, b = self.post(jt, "/ballpark/status", {"job": "00999"})
         self.assertEqual(b["run"]["state"], "done")
 
+    def test_long_summary_is_split_under_jobtread_limit(self):
+        # Job 00911 (Dec 8 2026): a 21-phase summary went over JobTread's 10,000-character
+        # Daily Log limit and the run failed at "writing the summary" with HTTP 400.
+        jt = FakeJobTread()
+        long_reply = json.loads(json.dumps(REPLY))
+        long_reply["open_questions"] = [f"Question {i}: " + "x" * 180 for i in range(120)]
+        with mock.patch.object(ballpark_scope, "extract", return_value=long_reply):
+            self.post(jt)
+        logs = [m["notes"] for m in jt.mutations("createDailyLog")][1:]     # skip "started"
+        self.assertGreater(len(logs), 1)
+        for log in logs:
+            self.assertLessEqual(len(log), 10000)
+        self.assertTrue(logs[0].startswith("[BALLPARK] Preliminary Ballpark"))
+        self.assertIn(f"(continued in part 2 of {len(logs)})", logs[0])
+        self.assertTrue(logs[1].startswith(f"[BALLPARK] (part 2 of {len(logs)}, continued)"))
+        joined = "\n".join(logs)
+        for i in range(120):
+            self.assertIn(f"Open question: Question {i}: ", joined)
+        self.assertEqual(jt.mutations("createTask")[-1]["name"], "Review Preliminary Ballpark budget")
+
+    def test_split_log_keeps_every_line(self):
+        text = "\n".join(f"line {i} " + "y" * 50 for i in range(500)) + "\n" + "z" * 25000
+        parts = ballpark.split_log(text, 1000)
+        self.assertTrue(all(len(p) <= 1000 for p in parts))
+        self.assertEqual("".join(parts).replace("\n", ""), text.replace("\n", ""))
+        self.assertEqual(ballpark.split_log("short"), ["short"])
+
+    def test_summary_failure_says_budget_is_complete(self):
+        jt = FakeJobTread()
+        real = jt.__call__
+
+        def flaky(q):
+            if "createDailyLog" in q and q["createDailyLog"]["$"]["notes"].startswith("[BALLPARK] Preliminary"):
+                raise RuntimeError("HTTP Error 400: Bad Request")
+            return real(q)
+        status, body = self.post(flaky)
+        logs = [m["notes"] for m in jt.mutations("createDailyLog")]
+        self.assertTrue(logs[-1].startswith("[BALLPARK-FAILED]"))
+        self.assertIn("written in full", logs[-1])
+        s, b = self.post(jt, "/ballpark/status", {"job": "00999"})
+        self.assertIn("[BALLPARK] Preliminary Ballpark", b["run"]["result"]["summary"])
+
     def test_budget_appearing_mid_run_stops_the_write(self):
         jt = FakeJobTread()
         calls = {"n": 0}
