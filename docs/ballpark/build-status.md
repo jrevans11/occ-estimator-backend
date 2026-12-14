@@ -655,3 +655,13 @@ Then, Jason's calls the same day (PR #56):
 - Spec section 11 items still open: #51 template price check, the days/hours rules, countertop installed vs.
   material (default installed), client-facing tier language (tool drafts it).
 - Template line prices are read live; if Tyler edits the template, the next run uses the new numbers.
+
+## Dec 14: summary over JobTread's Daily Log limit (job 00911)
+The Dec 8 live run on 00911 (Muncaster renovation) wrote all 21 budget groups, then failed at "writing
+the summary" with HTTP 400. JobTread caps Daily Log notes at 10,000 characters (`createDailyLog.notes`
+maxLength); the tool trimmed at 15,000, and a 21-phase summary was longer. Fix: a summary over the limit
+is posted whole across several `[BALLPARK]` Daily Logs labelled "part n of N" (cut at line breaks, 9,800
+characters each). The summary text is now also kept on the run record (visible on /ballpark/status), and a
+failure at the summary step says the budget was written in full and not to re-run. 00911's own summary
+can't be rebuilt exactly (the guided-intake answers aren't stored); its budget is complete and its NOTES
+lines are in place. A re-run can't duplicate lines: both the start and the run refuse a job with a budget.

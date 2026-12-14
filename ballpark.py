@@ -45,7 +45,8 @@ import site_scope
 TYLER_MEMBERSHIP_ID = "22PBsSvmYBUj"
 STORE_PREFIX = "ballpark:job:"
 MAX_RUNNING = 2
-MAX_LOG_CHARS = 15000
+MAX_LOG_CHARS = 9800   # JobTread refuses Daily Log notes over 10,000 characters (HTTP 400); leaves room for
+                       # the "(part 2 of 3)" heading a long summary gets when it is split
 STARTED_MARKER = "[BALLPARK] started"
 SUMMARY_MARKER = "[BALLPARK]"
 FAILED_MARKER = "[BALLPARK-FAILED]"
@@ -107,9 +108,39 @@ def _next_business_day(d):
     return d
 
 
+def split_log(notes, limit=MAX_LOG_CHARS):
+    """Pieces of at most `limit` characters, cut at line breaks where possible,
+    so a long summary is posted whole across several Daily Logs."""
+    parts, current = [], ""
+    for line in notes.split("\n"):
+        while len(line) > limit:                  # one line longer than a whole log: hard cut
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current = candidate
+    if current or not parts:
+        parts.append(current)
+    return parts
+
+
 def write_daily_log(jobtread_query, job_id, notes):
-    jobtread_query({"createDailyLog": {"$": {"jobId": job_id, "date": _today(), "notes": notes[:MAX_LOG_CHARS],
-                                              "notify": False}, "createdDailyLog": {"id": {}}}})
+    """One Daily Log, or several labelled "part n of N" when the text is over
+    JobTread's 10,000-character limit (job 00911, Dec 8 2026, failed on this)."""
+    parts = split_log(notes)
+    if len(parts) > 1:
+        n = len(parts)
+        parts = [parts[0] + f"\n(continued in part 2 of {n})"] + [
+            f"{SUMMARY_MARKER} (part {i} of {n}, continued)\n{p}" for i, p in enumerate(parts[1:], 2)]
+    for text in parts:
+        jobtread_query({"createDailyLog": {"$": {"jobId": job_id, "date": _today(), "notes": text,
+                                                  "notify": False}, "createdDailyLog": {"id": {}}}})
 
 
 def create_todo(jobtread_query, job_id, name, description=""):
@@ -286,6 +317,7 @@ def _process(run, form, jobtread_query, org_id, prepared=None):
                 raise BallparkError("The job got a budget while this run was working, so nothing was written.", 409)
             written = write_budget(jobtread_query, job["id"], result, reply)
             run["result"]["groups_written"] = len(written)
+            run["result"]["summary"] = text     # kept on the run so a failed log below can still be recovered
             step("writing the summary")
             write_daily_log(jobtread_query, job["id"], text)
             create_todo(jobtread_query, job["id"], "Review Preliminary Ballpark budget",
@@ -307,6 +339,9 @@ def _process(run, form, jobtread_query, org_id, prepared=None):
             reason = f"{FAILED_MARKER} {_now()} - the Preliminary Ballpark run stopped at '{run.get('step')}': {e}"
             if run.get("step") == "writing the budget":
                 reason += " Part of the budget may have been written; check the job's budget before re-running."
+            elif run.get("step") == "writing the summary":
+                reason += (" The budget was written in full; only the written summary is missing. Don't re-run "
+                           "(it refuses a job that has a budget); review the budget as it is.")
             try:
                 write_daily_log(jobtread_query, job["id"], reason)
                 create_todo(jobtread_query, job["id"], "Preliminary Ballpark run failed", reason)
