@@ -514,7 +514,7 @@ class QuickPassTests(Base):
         self.assertEqual(rf["project"]["visit_date"], "2026-10-19")
         self.assertEqual([q["id"] for q in out["questions"]], ["Q1", "Q2", "Q3"])
         self.assertEqual(out["inputs"], {"visit_date": "2026-10-19", "notes": 3, "photos": 3, "video_transcripts": 1,
-                                         "ai_summaries": 0})
+                                         "ai_summaries": 0, "granola": 0})
         self.assertEqual(out["usage"]["cost_usd"], 0.285)
         self.assertEqual(out["usage"]["calls"], 1)
         self.assertTrue(any("cost=$0.2850" in line for line in logs))
