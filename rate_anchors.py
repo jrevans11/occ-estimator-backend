@@ -180,7 +180,7 @@ _R = [
     ("finish_carpentry", [
         ("Miratec trim board (material)", r"miratec", None),
         ("PVC trim board (material)", r"\bpvc\b|azek|versatex|royal ?trim", None),
-        ("Primed finger-joint board (material)", r"\d+x\d+x\d+.*(prmd|primed|\bfj\b)|(prmd|primed).*\bfj\b", None),
+        ("Primed finger-joint board (material)", r"\d+x\d+x\d+.*(prmd|primed|\bfj\b)|(prmd|primed).*\bp?fj\b", None),
         ("Molding - base, shoe, casing, crown, stool (material)", r"\bwm\d|base shoe|\bbase\b|casing|crown|stool|brickmo|cove|quarter round|mould|molding|\bpfj\b|prmd|\b\d{3,4} pfj", None),
         ("Boards - pine, poplar, T&G (material)", r"t&g|v-?joint|poplar|pine|\bsyp\b|board|primed|\bfj\b|\d+x\d+x\d+", None),
         ("Shoe molding / baseboard install", r"shoe ?mold|shoemold|baseboard|\bbase\b", None),
@@ -203,10 +203,10 @@ _R = [
     ]),
     ("lumber_building_materials", [
         ("Sheet goods - OSB / plywood / lauan (material)", r"osb|plywood|lauan|sheath|cdx|\bply\b|extira", None),
-        ("Treated lumber (material)", r"\btrt\b|treated|grd c[on]t|ground contact", None),
+        ("Treated lumber (material)", r"\btrt\b|treated|grd c[on]t|ground contact|^\d+x\d+x\d+(\s*ft\.?)?\s+pt\b", None),
         ("PVC / cedar boards (material)", r"\bpvc\b|cedar", None),
         ("Timbers / beams / LVL (material)", r"\b(4x1[02]|4x8|6x6|6x8)\b|beam|lvl|glulam|timber|4x12|\bfir\b", None),
-        ("Studs / KD dimensional lumber (material)", r"\bkd\b|spf|syp|stud|#2|e&cb", None),
+        ("Studs / KD dimensional lumber (material)", r"\bkd\b|spf|syp|stud|#2|e&cb|dimensional lumber|prime lumber", None),
         ("Flush vents (material)", r"vent", "Flooring"),
         ("Material reimbursement / pickup (sub)", r"reimburse|material", None),
     ]),
