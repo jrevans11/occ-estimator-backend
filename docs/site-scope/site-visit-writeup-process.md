@@ -65,5 +65,5 @@ The drawings exist partly to produce budget quantities. Each quantity keeps its 
 - Drawn LiDAR measurements are optional and not part of the workflow.
 - Mark anything assumed as "(assumed)"; photo-estimated heights as "(est.)".
 - Floor plans and elevations (2D only, feet-and-inches) are drawn when walls are dictated clockwise per `floor-plan-drawing-rules.md`.
-- Never invent prices for licensed trade work (electrical, plumbing, HVAC, structural) - use $0 lines named "(PRICING TBD)" unless a sub bid or rate anchor exists (rate anchors: the vendor invoice history CSVs in this repo).
+- Never invent prices for licensed trade work (electrical, plumbing, HVAC, structural) - use $0 lines named "(PRICING TBD)" unless a sub bid or rate anchor exists (rate anchors: `rate_anchors.csv` in this repo, built from every vendor bill).
 - Quantities that rest on (est.) or (assumed) numbers are flagged in the internal NOTES item and in the question round before the budget goes to a client.

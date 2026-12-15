@@ -16,7 +16,7 @@ This repo is the Render-hosted Python backend (`app.py`) that reads inspection r
 
 ## Subs
 Redland Electric (864) 909-4441 electrical · Crawlspace Medic (864) 478-8598 crawlspace/foundation · Tile with Style (864) 205-3723 tile · Greer Flooring (864) 331-3000 carpet/LVP/refinish/small grout · Jordan Lumber (864) 238-4251 hardwood (finish work billed separately by Greg Porter Floorsanding).
-Rate anchors: `*_invoice_history.csv` in repo root.
+Rate anchors: `rate_anchors.csv` (built by `build_rate_anchors.py` from `vendor_bill_lines.csv`; most recent price is the anchor; rules in `rate_anchors.py`). The old `*_invoice_history.csv` files stay as raw history.
 
 ## JobTread
 - Org `22P9ppHePJKP`. Pave API `POST https://api.jobtread.com/pave`. Env: `JOBTREAD_API_KEY`, `JOBTREAD_ORG_ID`, `ANTHROPIC_API_KEY`, `WUFOO_API_KEY`, optional `RENDER_API_KEY`/`RENDER_SERVICE_ID` (Render, not in repo).

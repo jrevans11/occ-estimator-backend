@@ -53,6 +53,8 @@ import functools
 from concurrent.futures import ThreadPoolExecutor
 from xml.sax.saxutils import unescape
 
+import rate_anchors
+
 # ─────────────────────────────────────────────────────────────────────────
 # CLOSING REPAIR ESTIMATE MODEL (Oct 2026)
 # ─────────────────────────────────────────────────────────────────────────
@@ -394,8 +396,8 @@ significant flooring or tile install-refinish-retile work):
         if the addendum/report doesn't give enough detail to size it
     Crawlspace/Foundation (Crawlspace Medic): use the ranges already listed
     in the CRAWLSPACE/FOUNDATION section of this prompt. As of Jul 2026 these
-    are backed by real CSM invoices (not just quotes) — see
-    REAL_CRAWLSPACE_MEDIC_EXAMPLES below for the actual itemized jobs.
+    are backed by real CSM invoices (not just quotes) — see the Crawlspace
+    Work rows of the RATE ANCHORS block for the real billed prices.
     Flooring/Tile (Tile with Style / Greer Flooring / Jordan Lumber): a small
     crack/grout patch or a few replacement boards/tiles stays IN-HOUSE
     (STEP 3A) — only treat this as sub scope (and use sub_scope_price) for
@@ -421,8 +423,7 @@ significant flooring or tile install-refinish-retile work):
          floor prep, take-up/disposal of existing flooring, setting
          materials, trim, thresholds, underlayment, niche/bench/drain, etc.
       4. Sum steps 2 and 3 into a single sub_scope_price number.
-    Use REAL_TILE_WITH_STYLE_EXAMPLES, REAL_GREER_FLOORING_EXAMPLES, and
-    REAL_JORDAN_LUMBER_EXAMPLES below, and the SANITY-CHECK JOB TOTALS in the
+    Use the Flooring rows of the RATE ANCHORS block, and the SANITY-CHECK JOB TOTALS in the
     rate table, only as a gut-check on your computed number (if you're
     wildly outside the range for a comparable scope, reconsider your
     quantity assumption) — not as the primary way to arrive at the price.
@@ -816,33 +817,21 @@ def build_full_estimating_prompt(csv_path=None, redland_csv_path=None,
     the live prompt (Task #8) — everything above this point defines the
     pieces, this is where they get glued together.
 
-    Also splices in real Redland Electric examples (load_redland_reference_
-    examples()) plus, as of Jul 2026, real Crawlspace Medic, Tile with Style,
-    Greer Flooring, and Jordan Lumber examples (load_vendor_reference_
-    examples()) right after the in-house historical examples, so STEP 3B's
-    sub_scope_price reasoning has real scope-to-price anchors for all five
-    sub categories to work from, not just the static numeric ranges already
-    in ESTIMATING_LOGIC_SECTION / app.py's SYSTEM_PROMPT.
+    Until Dec 15, 2026 this also spliced in the Redland, Crawlspace Medic,
+    Tile with Style, Greer and Jordan invoice-history examples, unfiltered.
+    They are replaced by the job's RATE ANCHORS block (rate_anchors.py),
+    which call_claude_v2 sends after this prompt; RATE_ANCHORS_SECTION here
+    tells the model how to read it. The *_csv_path arguments are kept so
+    old callers don't break.
     """
     examples_text = load_historical_reference_examples(csv_path)
-    redland_text = load_redland_reference_examples(redland_csv_path)
-    csm_text = load_vendor_reference_examples(
-        crawlspace_medic_csv_path or DEFAULT_CRAWLSPACE_MEDIC_CSV,
-        CRAWLSPACE_MEDIC_REFERENCE_JOB_KEYS, "CRAWLSPACE_MEDIC",
-        "OCC's crawlspace/foundation sub — real cost before 45% markup")
-    tws_text = load_vendor_reference_examples(
-        tile_with_style_csv_path or DEFAULT_TILE_WITH_STYLE_CSV,
-        TILE_WITH_STYLE_REFERENCE_JOB_KEYS, "TILE_WITH_STYLE",
-        "OCC's tile sub — real cost before 45% markup")
-    greer_text = load_vendor_reference_examples(
-        greer_flooring_csv_path or DEFAULT_GREER_FLOORING_CSV,
-        GREER_FLOORING_REFERENCE_JOB_KEYS, "GREER_FLOORING",
-        "OCC's carpet/LVP/hardwood-refinish sub — real cost before 45% markup")
-    jordan_text = load_vendor_reference_examples(
-        jordan_lumber_csv_path or DEFAULT_JORDAN_LUMBER_CSV,
-        JORDAN_LUMBER_REFERENCE_JOB_KEYS, "JORDAN_LUMBER",
-        "OCC's hardwood flooring sub — real cost before 45% markup; finishing "
-        "line items are billed separately by Greg Porter Floorsanding, not Jordan Lumber")
+    # Dec 15, 2026 (Jason): the five vendor invoice-history blocks (Redland,
+    # Crawlspace Medic, Tile with Style, Greer, Jordan) are no longer spliced
+    # in here, unfiltered, on every job. Real sub and supplier prices now come
+    # from rate_anchors.csv (built from vendor_bill_lines.csv), filtered to the
+    # trades in the job and sent as a second system block by call_claude_v2
+    # (see job_rate_anchor_text). The *_csv_path arguments are kept so old
+    # callers don't break; they no longer change the prompt.
 
     prompt = ESTIMATING_LOGIC_SECTION
     # Structure/naming/description rules (Spec §1/§2/§5) and allowance +
@@ -861,17 +850,79 @@ def build_full_estimating_prompt(csv_path=None, redland_csv_path=None,
         prompt += "\n\n" + consolidated_text
     if examples_text:
         prompt += "\n\n" + examples_text
-    if redland_text:
-        prompt += "\n\n" + redland_text
-    if csm_text:
-        prompt += "\n\n" + csm_text
-    if tws_text:
-        prompt += "\n\n" + tws_text
-    if greer_text:
-        prompt += "\n\n" + greer_text
-    if jordan_text:
-        prompt += "\n\n" + jordan_text
+    prompt += "\n\n" + RATE_ANCHORS_SECTION
     return prompt
+
+
+# Tells the model how to use the job's RATE ANCHORS block, which comes as a
+# second system block after this (cached) prompt - see job_rate_anchor_text.
+RATE_ANCHORS_SECTION = """RATE ANCHORS (Dec 2026) — REAL PRICES FOR THIS JOB'S TRADES:
+A "RATE ANCHORS" block follows at the very end of these instructions. It is
+built from every Owners Choice Construction vendor bill and supplier receipt
+(subs' invoices, 84 Lumber, Ferguson and the like), cut down to the trades
+this job's documents mention. Every price is OCC's cost BEFORE markup.
+  - The MOST RECENT price is the anchor. The range and typical value show the
+    spread; prefer the most recent price unless the described scope is
+    clearly smaller or larger than the example.
+  - "per EA / SF / LF / HR" rows are unit rates: multiply by your quantity.
+  - "whole-job comparable" rows are what one lump-sum line, or one whole sub
+    invoice, cost. Compare a whole sub visit to them; never multiply them
+    by a quantity.
+  - Supplier rows include sales tax and are material cost (unit_cost).
+  - When an anchor covers comparable work it beats the static reference
+    ranges earlier in this prompt. When nothing in the block covers the
+    work, fall back to those ranges and the quote-required rules.
+  - Code checks every sub price and material cost against these ranges after
+    you answer and flags anything outside them for Jason, so stay inside a
+    range unless the scope truly differs - and then say why in quantity_note."""
+
+
+def _pdf_text(pdf_bytes, max_pages=40, max_chars=150000):
+    """Plain text of a PDF's first pages, for picking the job's trades only
+    (Claude still reads the PDF itself). "" on any failure."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        parts, total = [], 0
+        for i, page in enumerate(reader.pages):
+            if i >= max_pages or total >= max_chars:
+                break
+            text = page.extract_text() or ""
+            parts.append(text)
+            total += len(text)
+        return "\n".join(parts)[:max_chars]
+    except Exception as e:
+        print(f"  Rate anchors: could not read PDF text to pick trades ({type(e).__name__}: {e})")
+        return ""
+
+
+def job_rate_anchor_text(addendum_pdf_bytes=b"", inspection_pdf_bytes=b"",
+                         addendum_blocks=None, inspection_blocks=None):
+    """The RATE ANCHORS block for one closing-repair job, filtered to the cost
+    codes its documents mention. The addendum is read first (it is the list
+    of repairs actually requested); the inspection report only when there is
+    no addendum. When no readable text turns up (a scanned or photographed
+    addendum) every trade is sent, in a compact form. Never raises."""
+    try:
+        def block_text(blocks):
+            return "\n".join(b.get("text", "") for b in blocks or [] if b.get("type") == "text")
+
+        text = block_text(addendum_blocks)
+        if len(text.strip()) < 200 and addendum_pdf_bytes:
+            text = _pdf_text(addendum_pdf_bytes)
+        if len(text.strip()) < 200:
+            text = block_text(inspection_blocks)
+        if len(text.strip()) < 200 and inspection_pdf_bytes:
+            text = _pdf_text(inspection_pdf_bytes)
+        codes = rate_anchors.detect_cost_codes(text) if len(text.strip()) >= 200 else set()
+        if codes:
+            print(f"  Rate anchors: trades in this job - {', '.join(sorted(codes))}")
+            return rate_anchors.prompt_block(codes)
+        print("  Rate anchors: no readable document text - sending every trade (compact)")
+        return rate_anchors.prompt_block(None, examples=False, min_lines=2)
+    except Exception as e:   # anchors help the estimate; they must never stop it
+        print(f"  Rate anchors: skipped ({type(e).__name__}: {e})")
+        return ""
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -2060,6 +2111,9 @@ def _internal_note_flags(group):
         flags.append(f"Confidence: {confidence} - spot-check before sending.")
     if qty_note:
         flags.append(f"Quantity assumption: {qty_note}")
+    # Rate anchor check (Dec 15, 2026): set by rate_anchors.check_estimate,
+    # which log_internal_review_notes runs before anything is written.
+    flags.extend(group.get("anchor_review_notes") or [])
     return flags
 
 
@@ -2116,6 +2170,14 @@ def log_internal_review_notes(estimate):
     lines = []
     if not estimate:
         return lines
+
+    # Dec 15, 2026 (Jason): compare every sub price and material cost to the
+    # rate anchors first, so a line outside its range gets an internal review
+    # note - in this log AND in the group's hidden NOTES item, which
+    # add_cost_groups_v2 writes after this runs. Never raises; reprices nothing.
+    flagged = rate_anchors.check_estimate(estimate)
+    if flagged:
+        print(f"  Rate anchor check: {flagged} line(s) outside their anchor range")
 
     for group in estimate.get("cost_groups", []) or []:
         title = (group.get("title", "") or "Untitled group").strip()
@@ -3343,11 +3405,15 @@ def call_claude_v2(addendum_pdf_bytes, inspection_pdf_bytes, client_name,
         if inspection_file_id:
             _check_pdf_page_count(inspection_pdf_bytes, "Inspection report")
 
+        anchor_text = job_rate_anchor_text(addendum_pdf_bytes, inspection_pdf_bytes,
+                                           addendum_blocks, inspection_blocks)
+
         return _call_claude_v2_core(
             content, system_prompt, anthropic_api_key,
             model=model, max_tokens=max_tokens, timeout=timeout,
             caller_label="call_claude_v2",
             beta_headers=[_FILES_API_BETA] if uploaded_ids else None,
+            extra_system_text=anchor_text,
         )
     finally:
         # Uploaded files persist until deleted. One PDF per submission would
@@ -3360,7 +3426,8 @@ def call_claude_v2(addendum_pdf_bytes, inspection_pdf_bytes, client_name,
 
 def _call_claude_v2_core(content, system_prompt, anthropic_api_key,
                           model=None, max_tokens=24000, timeout=180,
-                          caller_label="call_claude_v2", beta_headers=None):
+                          caller_label="call_claude_v2", beta_headers=None,
+                          extra_system_text=None):
     """The API call, retry policy and response parsing behind
     call_claude_v2: takes the already-built `content` list, streams the
     request, escalates max_tokens on truncation, waits and retries transient
@@ -3379,6 +3446,10 @@ def _call_claude_v2_core(content, system_prompt, anthropic_api_key,
         "text": system_prompt,
         "cache_control": {"type": "ephemeral"},
     }]
+    # The job's own RATE ANCHORS block goes AFTER the cached prompt, so the
+    # big shared prompt stays cacheable from job to job (Dec 15, 2026).
+    if extra_system_text:
+        system_blocks.append({"type": "text", "text": extra_system_text})
 
     if not model:
         model = get_closing_estimate_model()
