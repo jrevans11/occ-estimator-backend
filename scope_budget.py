@@ -29,6 +29,7 @@ import traceback
 import urllib.error
 
 import estimate_v2_draft as v2
+import rate_anchors
 import scope_quickpass as qp
 import site_scope
 
@@ -50,14 +51,6 @@ MAX_GROUP_NAME = 60
 SRC_WORDS = {"dictated": "dictated / answered", "est": "est. from photos", "assumed": "assumed"}
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-# (file, vendor, trade) - the sub invoice histories, as rate anchors.
-VENDOR_FILES = (
-    ("redland_electric_invoice_history.csv", "Redland Electric", "electrical"),
-    ("crawlspace_medic_invoice_history.csv", "Crawlspace Medic", "crawlspace"),
-    ("tile_with_style_invoice_history.csv", "Tile with Style", "tile"),
-    ("greer_flooring_invoice_history.csv", "Greer Flooring", "flooring"),
-    ("jordan_lumber_invoice_history.csv", "Jordan Lumber Co.", "hardwood flooring"),
-)
 CALIBRATION_FILE = "consolidated_trade_group_calibration.csv"
 
 
@@ -79,32 +72,25 @@ def _short(text, n=240):
     return text if len(text) <= n else text[:n - 3].rstrip() + "..."
 
 
-def load_anchors(directory=_DIR):
-    """Every row of the sub invoice histories and Jason's priced trade groups,
-    as [(anchor id, one line of text)]. Ids are stable while the files are.
+def load_anchors(directory=_DIR, cost_codes=None):
+    """The rate anchors (rate_anchors.csv, built from every vendor bill by
+    build_rate_anchors.py; ids R1..) and Jason's priced trade groups (ids
+    C1..), as [(anchor id, one line of text)]. cost_codes limits the rate
+    anchors to those trades (None = all); the priced groups always come.
     A missing file is skipped (logged), never fatal."""
     out = []
-
-    def rows(name):
-        path = os.path.join(directory, name)
-        try:
-            with open(path, newline="", encoding="utf-8") as f:
-                return list(csv.DictReader(f))
-        except OSError:
-            print(f"Scope budget: rate anchor file {name} not found - skipped")
-            return []
-
-    for name, vendor, trade in VENDOR_FILES:
-        for r in rows(name):
-            date = r.get("invoice_date") or r.get("doc_date") or ""
-            qty, unit = r.get("quantity") or "", r.get("unit") or ""
-            each = r.get("unit_price") or ""
-            amount = _money(r.get("line_amount"))
-            math = f"{qty} {unit} x {_money(each)} = {amount}".replace("  ", " ") if qty and each else amount
-            text = (f"{vendor} ({trade}) | {date} | {_short(r.get('line_item_description'), 120)} | {math} | "
-                    f"job total {_money(r.get('job_total_billed'))} | {_short(r.get('scope_notes'))}")
-            out.append((f"A{len(out) + 1}", text))
-    for r in rows(CALIBRATION_FILE):
+    path = os.path.join(directory, os.path.basename(rate_anchors.ANCHORS_CSV))
+    for r in rate_anchors.anchors_for(cost_codes, path, include_other=True):
+        line = rate_anchors.anchor_line(r)
+        out.append((r["anchor_id"], line.split(" | ", 1)[1]))
+    try:
+        with open(os.path.join(directory, CALIBRATION_FILE), newline="", encoding="utf-8") as f:
+            calibration = list(csv.DictReader(f))
+    except OSError:
+        print(f"Scope budget: rate anchor file {CALIBRATION_FILE} not found - skipped")
+        calibration = []
+    n = 0
+    for r in calibration:
         model = (r.get("pricing_model") or "").strip()
         if model == "sub" and r.get("sub_cost"):
             price = f"sub cost {_money(r['sub_cost'])}"
@@ -113,9 +99,24 @@ def load_anchors(directory=_DIR):
                      "materials at cost")
         else:
             continue
-        out.append((f"A{len(out) + 1}", f"OCC priced trade group, {r.get('source_job')} | {r.get('group_name')} | "
+        n += 1
+        out.append((f"C{n}", f"OCC priced trade group, {r.get('source_job')} | {r.get('group_name')} | "
                                         f"{price} | {_short(r.get('scope_summary'))}"))
     return out
+
+
+def job_cost_codes(room_file, page):
+    """The cost codes this job's scope touches, read off the scope items and
+    the Page's trades - the rate anchors sent to Claude are limited to these.
+    None when nothing is recognised (then every trade goes, in short form)."""
+    bits = []
+    for s in (room_file or {}).get("scope_items") or []:
+        if isinstance(s, dict):
+            bits += [str(s.get(k) or "") for k in ("trade", "area", "work", "detail", "licensed_trade")]
+    for t in (page or {}).get("trades") or []:
+        bits.append(json.dumps(t) if isinstance(t, (dict, list)) else str(t))
+    codes = rate_anchors.detect_cost_codes("\n".join(bits))
+    return codes or None
 
 
 # ── The Claude call ──────────────────────────────────────────────────────────
@@ -127,7 +128,7 @@ WHAT YOU GET
 - The scope Page's trades and optional alternates.
 - Working quantities (W1, W2...) worked out by code from the drawings, each with its source.
 - Jason's answers to the site questions.
-- Below: rate anchors (A1, A2...) - real costs to OCC from its subs' invoices and from trade groups Jason priced himself - and real past OCC in-house groups with hours and materials.
+- Below: rate anchors (R1, R2...) - real costs to OCC from its own vendor bills and receipts, for this job's trades - plus trade groups Jason priced himself (C1, C2...) and real past OCC in-house groups with hours and materials. Cite either kind of id in "anchors".
 
 HOW TO BUILD IT
 1. Group by trade or area, the way the scope Page groups its trades (Demolition, Framing and Structural, Electrical, Trim and Carpentry, Patch and Paint, Flooring...). Every scope item goes in exactly one group - list its id in scope_item_ids. Usually 3 to 12 groups.
@@ -162,18 +163,21 @@ Reply with one JSON object and nothing else:
    "labor": [{{"task": "Carpentry - jambs and casing", "hours": 14}}],
    "materials": [{{"item": "1x10 in. x 8 ft primed finger-joint pine board", "qty": 8, "unit": "8 ft piece", "unit_cost": 21.98, "qty_ref": "S6", "allowance": false}}],
    "haul_away_loads": 0,
-   "subs": [{{"name": "Electrical relocation", "sub": "Redland Electric", "licensed_trade": "electrical", "cost": 600, "anchors": ["A10"], "basis": "two receptacle moves at about $150 each plus a trip, per A10"}}]}}],
+   "subs": [{{"name": "Electrical relocation", "sub": "Redland Electric", "licensed_trade": "electrical", "cost": 600, "anchors": ["R063"], "basis": "two receptacle moves at about $150 each plus a trip, per R063"}}]}}],
  "alternates": []}}
 Use [] for a group's empty lists. "sub" and "licensed_trade" are null when they don't apply.
 """
 
 
-def system_blocks():
+def system_blocks(cost_codes=None):
+    """[cached block: instructions, Jason's priced groups, past in-house
+    groups; then the rate anchors for this job's cost codes]. The anchors
+    change per job, so they sit after the cache breakpoint."""
     text = INSTRUCTIONS.format(cost_codes=", ".join(v2.COST_CODE_MAP))
-    anchors = load_anchors()
-    if anchors:
-        text += ("\n\n===== RATE ANCHORS (cost to OCC, before OCC's markup) =====\n"
-                 + "\n".join(f"{aid} | {line}" for aid, line in anchors))
+    priced = [(aid, line) for aid, line in load_anchors(cost_codes=set()) if aid.startswith("C")]
+    if priced:
+        text += ("\n\n===== TRADE GROUPS JASON PRICED (cost to OCC, before OCC's markup) =====\n"
+                 + "\n".join(f"{aid} | {line}" for aid, line in priced))
     try:
         history = v2.load_historical_reference_examples()
     except Exception as e:   # reference examples are a nice-to-have
@@ -182,7 +186,18 @@ def system_blocks():
     if history:
         text += ("\n\n===== PAST OCC IN-HOUSE GROUPS (closing repairs - real hours and materials; "
                  "a remodel group is usually larger) =====\n" + history)
-    return [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]
+    blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]
+    try:
+        if cost_codes:
+            rates = rate_anchors.prompt_block(cost_codes)
+        else:
+            rates = rate_anchors.prompt_block(None, examples=False, min_lines=2)
+    except Exception as e:   # anchors are a nice-to-have; pricing rules still hold
+        print(f"Scope budget: rate anchors skipped: {e}")
+        rates = ""
+    if rates:
+        blocks.append({"type": "text", "text": rates})
+    return blocks
 
 
 def working_quantities(room_file):
@@ -652,7 +667,8 @@ def run_budget(run, step_state, save, jobtread_query, org_id, log=print):
         room_file, page = run["room_file"], b.get("page_content") or {}
         quantities = working_quantities(room_file)
         label = f"Scope budget job {run['job'].get('number')}"
-        answer, usage = qp.ask_for_json(system_blocks(), build_content(run, room_file, page, quantities),
+        answer, usage = qp.ask_for_json(system_blocks(job_cost_codes(room_file, page)),
+                                        build_content(run, room_file, page, quantities),
                                         parse_answer, label, log,
                                         refused="Claude declined to price this scope. Tap Build to try again.",
                                         retry_hint="Tap Build to try again.")

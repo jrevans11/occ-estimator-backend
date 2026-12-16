@@ -294,6 +294,27 @@ Verification for both: files compile, mock end-to-end write confirms two notes i
 
 ---
 
+## Rate anchors from every vendor bill (Dec 15, 2026)
+
+**What changed:** `build_rate_anchors.py` turns `vendor_bill_lines.csv` (3,220 lines of vendor bills and card receipts) into `rate_anchors.csv`: one row per trade + scope item (+ unit), with line count, low/high, typical (median) and MOST RECENT price - the most recent price is the anchor (Jason's rule). Re-run it whenever `vendor_bill_lines.csv` is refreshed, and commit both with `[skip render]` in the message if no code changed. Shared rules (trade names, scope-item rules, board sizes, cost-code keywords, range check) live in `rate_anchors.py`.
+
+**Data rules (Jason's plan):**
+- Supplier receipts (84 Lumber, Ferguson, Lansing, GBS, Floor & Decor) include sales tax, at the receipt's own rate (6% when the receipt's rate isn't believable). Jordan Wholesale Lumber and Greer Flooring tax only their material lines.
+- The `itemized` flag doesn't match the unit/unit_price columns, so it is ignored: the unit type decides. Lump-sum lines become whole-job comparables ("job comparable"), never per-unit rates. Each sub invoice also gives a "Whole sub invoice (all lines)" comparable per trade.
+- Progress bills use the "Item Total" from the notes, or qty x unit price when qty is a fraction; otherwise skipped (full price unknown).
+- Dropped: negative and zero lines, deposits/payments/credits, Ferguson model-number "LF" suffixes read as linear feet, and outliers (log-scale Tukey fence AND more than 2.5x off the median, only when a group has 4+ lines).
+- Boards bought by the piece become per-LF with the nominal size ("Primed finger-joint board - 1x4").
+
+**Closing-repair estimator (v2):** the unfiltered Redland/vendor CSV text is gone from the cached prompt. `job_rate_anchor_text()` reads the addendum text (inspection report if there's no addendum), picks the cost codes it mentions, and sends only those trades' anchors as a second, uncached system block. A scanned addendum with no text sends every trade in a short form. After Claude answers, `rate_anchors.check_estimate()` compares each sub price and material unit cost to its anchor range (fewer than 3 lines: +/-25% around what there is) and writes "Rate anchor check: ..." lines into the group's hidden NOTES item. Allowances are not checked.
+
+**Site Scope budget:** same anchors (ids R1.., filtered to the job's scope items and Page trades) plus Jason's priced trade groups (ids C1.., always sent). The old A1.. ids are gone. Licensed work still needs a cited anchor id or it is written as $0 (PRICING TBD).
+
+**JobTread catalog review:** `catalog_anchor_review.py` (offline, never calls JobTread) matches catalog items to anchors and writes a review CSV; it became the Google Sheet "OCC Catalog vs Rate Anchors - Review (Dec 2026)" with Read me, Catalog vs anchors and Reno review tabs and an Approve column. 711 of the 1,427 top-level catalog items were checked (read-only Pave query); 109 matched (40 Strong, mostly lumber, PT and trim boards priced per foot from 84 Lumber; 51 Check; 18 renovation-template placeholders at $0). Catalog items are org `costItems` with no job and no cost group; template items have a cost group and link back through `organizationCostItem`. Matching rules: same cost code (or one the name points to), same unit, sub items only to sub anchors, boards only to their own size's per-LF anchor, the item's main word must be in the anchor's name, and anything more than 3x off the current cost is left out.
+
+**Not yet done:** not tested live against a real closing-repair job; nothing from the catalog Sheet is written to JobTread until Jason marks rows Yes and says go (one cost update per approved row, cost only).
+
+---
+
 ## Active Project: Preliminary Ballpark Tool (started Oct 27, 2026) — READ THE DOCS FIRST
 
 Tyler runs it after a site visit on a Renovation or Addition job: `/intake/ballpark` (sales-lead-tool, PM menu) → `POST /ballpark` here → budget from the Master Design Build Template, a `[BALLPARK]` summary Daily Log, and a review to-do for Tyler. Read `docs/ballpark/BALLPARK_TOOL_BUILD_SPEC.md` (decisions) and `docs/ballpark/build-status.md` (what's built, Jason's Oct 27 answers, the Malm check, what's open) before working on it. Code: `ballpark*.py`, `ballpark_tier_prices.json`. Same working rules as the Site Scope Tool below (new files, one anchored `app.py` branch, 512 MB, background thread, branch + PR).

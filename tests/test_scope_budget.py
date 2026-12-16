@@ -98,7 +98,7 @@ def budget_answer(**over):
          "scope_lines": ["Add two receptacles on Wall 2"], "notes": [], "internal_notes": [],
          "labor": [], "materials": [],
          "subs": [{"name": "Receptacles", "sub": "Redland Electric", "licensed_trade": "electrical",
-                   "cost": 300, "anchors": ["A9"], "basis": "two at $150 each"}]},
+                   "cost": 300, "anchors": ["R063"], "basis": "two at $150 each"}]},
         {"name": "Structural", "cost_code": "Framing", "scope_item_ids": ["S3", "S1"],
          "scope_lines": ["Install a steel lintel"], "notes": [], "internal_notes": [], "labor": [], "materials": [],
          "subs": [{"name": "Steel lintel and engineer's letter", "sub": None, "licensed_trade": "structural",
@@ -165,13 +165,38 @@ class CleaningTests(unittest.TestCase):
         self.assertGreater(len(anchors), 50)
         self.assertTrue(any("Redland Electric" in t for t in anchors.values()))
         self.assertTrue(any("OCC priced trade group" in t for t in anchors.values()))
+        self.assertTrue(any(a.startswith("R") for a in anchors))
+        self.assertTrue(any(a.startswith("C") for a in anchors))
         self.assertEqual(bud.load_anchors(directory="/nonexistent"), [])
 
+    def test_anchors_filter_to_the_job_trades(self):
+        only = dict(bud.load_anchors(cost_codes={"Electrical"}))
+        rates = [t for a, t in only.items() if a.startswith("R")]
+        self.assertTrue(rates)
+        self.assertTrue(all(t.startswith("Electrical | ") for t in rates))
+        # Priced groups always come, with the same ids either way.
+        everything = dict(bud.load_anchors())
+        self.assertEqual({a for a in only if a.startswith("C")}, {a for a in everything if a.startswith("C")})
+
+    def test_job_cost_codes(self):
+        room = {"scope_items": [{"trade": "Electrical", "work": "Add two receptacles"},
+                                {"trade": "Carpentry", "work": "Replace door casing"}]}
+        codes = bud.job_cost_codes(room, {"trades": ["Paint"]})
+        self.assertIn("Electrical", codes)
+        self.assertIsNone(bud.job_cost_codes({}, {}))
+
     def test_system_prompt(self):
-        text = bud.system_blocks()[0]["text"]
-        self.assertIn("RATE ANCHORS", text)
+        blocks = bud.system_blocks()
+        text = blocks[0]["text"]
+        self.assertIn("TRADE GROUPS JASON PRICED", text)
         self.assertIn("Trim & Millwork", text)
         self.assertIn('"groups"', text)
+        self.assertEqual(blocks[0]["cache_control"], {"type": "ephemeral"})
+        self.assertIn("RATE ANCHORS (all trades)", blocks[1]["text"])
+        self.assertNotIn("cache_control", blocks[1])
+        filtered = bud.system_blocks({"Electrical"})[1]["text"]
+        self.assertIn("for this job's trades: Electrical", filtered)
+        self.assertNotIn("| Plumbing |", filtered)
 
 
 class PricingTests(tr.Base):
