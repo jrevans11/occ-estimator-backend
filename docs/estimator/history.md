@@ -311,7 +311,9 @@ Verification for both: files compile, mock end-to-end write confirms two notes i
 
 **JobTread catalog review:** `catalog_anchor_review.py` (offline, never calls JobTread) matches catalog items to anchors and writes a review CSV; it became the Google Sheet "OCC Catalog vs Rate Anchors - Review (Dec 2026)" with Read me, Catalog vs anchors and Reno review tabs and an Approve column. 711 of the 1,427 top-level catalog items were checked (read-only Pave query); 109 matched (40 Strong, mostly lumber, PT and trim boards priced per foot from 84 Lumber; 51 Check; 18 renovation-template placeholders at $0). Catalog items are org `costItems` with no job and no cost group; template items have a cost group and link back through `organizationCostItem`. Matching rules: same cost code (or one the name points to), same unit, sub items only to sub anchors, boards only to their own size's per-LF anchor, the item's main word must be in the anchor's name, and anything more than 3x off the current cost is left out.
 
-**Not yet done:** not tested live against a real closing-repair job; nothing from the catalog Sheet is written to JobTread until Jason marks rows Yes and says go (one cost update per approved row, cost only).
+**Catalog write-back (Dec 16, 2026):** Jason marked 43 rows Yes on "Catalog vs anchors" (all lumber, PT and trim boards; 40 Strong + 3 Check: 2x12x8 PT, 1x4x16 and 1x8x8 Primed PFJ). Each catalog item's `unitCost` was set to the Suggested cost (receipt anchor), one `updateCostItem` per item, then re-read from JobTread: all 43 confirmed, none failed. Updating `unitCost` alone leaves `unitPrice` unchanged, so the markup drifted; Jason then had `unitPrice` set to cost x 1.65 (rounded to the cent) on the same 43 items, also confirmed. Rows marked No were not touched. Reno review tab: Jason reviewed it, no changes needed. Home Depot / Lowe's retail prices were considered and dropped: web-search prices were stale and mixed grades, and Lowe's blocks automated reads, so the receipts stay the source.
+
+**Not yet done:** not tested live against a real closing-repair job.
 
 ---
 
