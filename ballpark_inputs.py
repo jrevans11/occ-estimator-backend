@@ -4,6 +4,8 @@ Pulls, for a Renovation or Addition job:
   - CompanyCam: video transcripts (walkthroughs and Tyler's scope summary),
     photo descriptions, Page text. The project comes from JobTread
     job.companycamId, falling back to a CompanyCam search by address.
+  - JobTread files: plan PDFs on the job or its location, read into a
+    takeoff by ballpark_plans.py (off with BALLPARK_PLANS=off).
   - JobTread: job comments, Daily Logs (minus [OCC-AUTO] and the tool's own
     [BALLPARK] logs), Rendr parameters (job.parameters, usually null today).
 
@@ -11,6 +13,7 @@ Returns one context dict; ballpark_scope.py turns it into a scope. Nothing
 here writes anywhere.
 """
 
+import ballpark_plans
 import companycam_api as cc
 from site_scope import _photo_description, _video_duration
 
@@ -200,8 +203,9 @@ def gather_companycam(project_id, warnings):
     return out
 
 
-def gather(job_ref, jobtread_query, org_id):
-    """Everything the scope extraction reads, for one job."""
+def gather(job_ref, jobtread_query, org_id, step=None):
+    """Everything the scope extraction reads, for one job. step(name), when
+    given, reports progress (the plan read takes a few minutes)."""
     warnings = []
     job = find_job(job_ref, jobtread_query, org_id)
     check_job_type(job)
@@ -220,6 +224,14 @@ def gather(job_ref, jobtread_query, org_id):
         warnings.append(f"{len(camera['missing_transcripts'])} CompanyCam video(s) had no transcript and were "
                         "not read.")
 
+    if step:
+        step("reading the plans")
+    try:
+        plans = ballpark_plans.read_for_job(job["id"], jobtread_query, warnings)
+    except Exception as e:      # plans are a bonus; never stop the run over them
+        warnings.append(f"Reading the plans failed: {e}. The budget was built without them.")
+        plans = None
+
     return {
         "job": {"id": job["id"], "number": job.get("number"), "name": job.get("name"),
                 "address": (job.get("location") or {}).get("address"),
@@ -229,5 +241,6 @@ def gather(job_ref, jobtread_query, org_id):
         "daily_logs": [{"date": l.get("date"), "text": l.get("notes")} for l in logs],
         "rendr": rendr,
         "companycam": camera,
+        "plans": plans,
         "warnings": warnings,
     }

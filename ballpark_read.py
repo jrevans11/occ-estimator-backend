@@ -77,8 +77,19 @@ def what_was_read(context):
         "comments": len(context.get("comments") or []),
         "daily_logs": len(context.get("daily_logs") or []),
         "rendr": bool(context.get("rendr")),
+        "plans": _plans_read(context.get("plans")),
         "warnings": context.get("warnings") or [],
     }
+
+
+def _plans_read(plans):
+    """What the plan read looked at (the takeoff itself is kept for review)."""
+    if not plans:
+        return None
+    return {"used": bool(plans.get("used")), "files": plans.get("files") or [],
+            "sheets": len(plans.get("pages") or []), "not_shown": plans.get("not_shown") or [],
+            "skipped": plans.get("skipped") or [], "flags": len(plans.get("flags") or []),
+            "cost_usd": plans.get("cost_usd"), "note": plans.get("note"), "takeoff": plans.get("takeoff")}
 
 
 def summary_context(read):
@@ -91,6 +102,9 @@ def summary_context(read):
                        "missing_transcripts": seen.get("missing_videos") or []},
         "comments": [{}] * int(seen.get("comments") or 0),
         "daily_logs": [{}] * int(seen.get("daily_logs") or 0),
+        "plans": {"used": bool((seen.get("plans") or {}).get("used")),
+                  "pages": [{}] * int((seen.get("plans") or {}).get("sheets") or 0),
+                  "files": (seen.get("plans") or {}).get("files") or []},
         "warnings": seen.get("warnings") or [],
     }
 
@@ -111,7 +125,7 @@ def _process(record, jobtread_query, org_id):
 
     try:
         step("reading the site visit")
-        context = inputs.gather(job["id"], jobtread_query, org_id)
+        context = inputs.gather(job["id"], jobtread_query, org_id, step=step)
         record["read"] = what_was_read(context)
         step("working out the scope")
         form = {"notes": record["notes"]} if record.get("notes") else {}
