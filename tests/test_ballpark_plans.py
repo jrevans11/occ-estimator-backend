@@ -164,7 +164,7 @@ class Rendering(unittest.TestCase):
         self.assertEqual(calls, [0, 2])
         self.assertTrue(rendered[0][0] and rendered[2][0])
         self.assertIn("A1.1", warnings[0])
-        self.assertIn("sent to Claude as the PDF page itself", warnings[0])
+        self.assertIn("read as the PDF page instead", warnings[0])
         blocks, not_shown = plans.build_blocks(pages, rendered, failed)
         self.assertEqual(len(not_shown), 1)
         self.assertIn("too heavy to render", pages[1]["shown"])
@@ -395,8 +395,8 @@ class Checks(unittest.TestCase):
              "windows": {"count": M(9, "count")},
              "conflicts": ["The two sets show different porch depths."], "unreadable": ["A4.2 notes"]}
         flags = plans.check(t)
-        self.assertTrue(any("roof.area_sf = 1400 by scaled (A2.1)" in f for f in flags))
-        self.assertTrue(any("cabinet_lf_base" in f for f in flags))
+        self.assertTrue(any("Roof area SF: about 1400 (measured off the drawing on A2.1)" in f for f in flags))
+        self.assertTrue(any("Kitchen cabinet LF base: about 18 (estimated on A1.1)" in f for f in flags))
         self.assertFalse(any("windows" in f for f in flags))
         self.assertTrue(any(f.startswith("Plans conflict") for f in flags))
         self.assertTrue(any(f.startswith("Plans unreadable") for f in flags))
