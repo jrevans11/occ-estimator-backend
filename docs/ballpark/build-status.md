@@ -665,3 +665,24 @@ characters each). The summary text is now also kept on the run record (visible o
 failure at the summary step says the budget was written in full and not to re-run. 00911's own summary
 can't be rebuilt exactly (the guided-intake answers aren't stored); its budget is complete and its NOTES
 lines are in place. A re-run can't duplicate lines: both the start and the run refuse a job with a budget.
+
+## Dec 17: plan PDFs from JobTread (Tyler's ask, test job 00965 La Grace Cottages)
+New `ballpark_plans.py`, called from `ballpark_inputs.gather` (status step "reading the plans").
+- Files: `job.files` + `job.location.files`, merged by id; PDFs only; paperwork names skipped; same
+  name + size counts as one upload (La Grace has its 11 MB set uploaded twice); at most 4 files, 40 pages
+  each, 60 MB each. A PDF whose first pages are under 11x17 is skipped unless its name says plans.
+- Images: pypdfium2 (new requirement) renders grayscale. Floor plans and window/door schedules: 150 dpi
+  tiles of 1988x1344 px with 8% overlap (a 36x24 sheet is 3x3). Elevations, foundation, roof, site:
+  100 dpi tiles. Others: one whole-sheet image. At most 60 images and 16 MB of image bytes per call;
+  over budget a sheet drops to a whole-sheet image, then to its text layer only (named in warnings).
+- Each sheet's PDF text layer goes in as exact text, with any printed scale and the px-per-foot at that
+  scale (Claude is told to check it against a labeled dimension, since sets are often printed half size).
+- Takeoff: one Claude call (effort high). Every value is {value, sheet, method, note}. Code checks: room
+  sum vs printed heated SF (flag outside 80-105%), each room L x W vs its SF (over 10%), room sides
+  under 3 ft or over 60 ft, a level's printed SF over its overall box, and every scaled or estimated
+  value. Flags go in the run's warnings (so into the [BALLPARK] summary's review section) and into the
+  scope call, which marks them "estimated" and asks about them.
+- Scope call: new PLANS rule in the prompt; the takeoff block sits before the tier table. Claude cost
+  includes the takeoff (`plans_cost_usd` on the reply).
+- Any failure (download, PDF, Claude) becomes a warning and the run goes on without plans.
+  `BALLPARK_PLANS=off` on Render switches it off.

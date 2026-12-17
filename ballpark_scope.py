@@ -17,6 +17,7 @@ whose specific brand was named on site and isn't in the tier table.
 import json
 import time
 
+import ballpark_plans
 import ballpark_pricing as bp
 import scope_quickpass as qp
 
@@ -108,6 +109,8 @@ When anything conflicts, the scope summary and meeting notes win over earlier wa
 4. Walkthrough video transcripts and photo descriptions.
 5. Rendr measurements (job parameters) when present.
 Transcripts are machine-generated; read through mis-hearings.
+
+PLANS (the PLAN TAKEOFF block, when the job has plan PDFs in JobTread): for SIZES and COUNTS (square footage, room sizes, window and door counts, fixtures, cabinet LF, roof, foundation), plan values read off the sheets (method printed, dimension, schedule or count) beat estimates from photos, video or typical sizes. Tyler's tool-page entries still win, and the scope summary and notes still decide WHAT is in scope: plans show what's drawn, not what OCC was asked to do. Cite the sheet in sources (e.g. "heated_sf: 1,240 printed on A1.1"). A plan value marked scaled or estimated, or named in CHECKS ON THE TAKEOFF, is an estimate: set its field_status to "estimated" and add it to open_questions. When the plans and the visit material disagree on a size, use the plans and add a conflicts note.
 
 RULES FOR THE SCOPE:
 - Only include work that was actually discussed as in scope. Never invent scope to fill fields. Things \
@@ -358,6 +361,9 @@ def build_user_content(context, form, tier_prices):
     missing = camera.get("missing_transcripts") or []
     if missing:
         parts.append(f"NOTE: {len(missing)} video(s) had no transcript and could not be read.")
+    plan_block = ballpark_plans.scope_text(context.get("plans"))
+    if plan_block:
+        parts.append(plan_block)
     parts.append("TIER TABLE ITEMS (use these item names for fixtures):\n" + tier_table_items(tier_prices))
     parts.append("Write the JSON object now.")
     return "\n\n".join(parts)
@@ -484,4 +490,8 @@ def extract(context, form, tier_prices):
         reply["cost_usd"] = qp.run_cost(usage, served)
     except Exception:
         reply["cost_usd"] = None
+    plans_cost = (context.get("plans") or {}).get("cost_usd")
+    if plans_cost:
+        reply["plans_cost_usd"] = plans_cost
+        reply["cost_usd"] = round((reply["cost_usd"] or 0) + plans_cost, 4)
     return reply

@@ -263,7 +263,9 @@ def summary_text(job, result, reply, context):
                   f"Read {len(camera.get('transcripts') or [])} transcript(s), "
                   f"{len(camera.get('photos') or [])} photo description(s), "
                   f"{len(context.get('comments') or [])} comment(s), "
-                  f"{len(context.get('daily_logs') or [])} Daily Log(s).")
+                  f"{len(context.get('daily_logs') or [])} Daily Log(s)"
+                  + (f", {len((context.get('plans') or {}).get('pages') or [])} plan sheet(s)"
+                     if (context.get("plans") or {}).get("used") else "") + ".")
     parts.append(_bullets(review))
     sources = reply.get("sources") or {}
     if sources:
