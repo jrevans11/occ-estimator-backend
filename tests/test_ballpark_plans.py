@@ -140,11 +140,9 @@ class Rendering(unittest.TestCase):
             path = os.path.join(tmp, "p.pdf")
             with open(path, "wb") as fh:
                 fh.write(pdf_bytes)
-            out = os.path.join(tmp, "scan.json")
-            ok, _, _ = plans._run_child("scan", {"path": path, "name": "p.pdf", "fi": 0, "out": out}, tmp)
-            self.assertTrue(ok)
-            with open(out) as fh:
-                pages = json.load(fh)["pages"]
+            head, pages, reason = plans._scan_in_children(path, "p.pdf", 0, tmp, [], {})
+            self.assertIsNotNone(head, reason)
+            self.assertEqual(len(pages), 3)
             plans.plan_layout(pages)
             real = plans._run_child
             calls = []
@@ -210,6 +208,135 @@ class Rendering(unittest.TestCase):
         block = plans.scope_text(out)
         self.assertIn("PLAN TAKEOFF", block)
         self.assertIn("House Plans.pdf (1 pages)", block)
+
+
+@unittest.skipUnless(HAVE_REPORTLAB, "reportlab not installed")
+class LargeFiles(unittest.TestCase):
+    """Plan sets too heavy for pdfium within the cap go to Claude as the PDF itself."""
+
+    def _job(self, name, pdf_bytes):
+        return lambda query: {"job": {"files": {"nodes": [
+            {"id": "f1", "name": name, "size": len(pdf_bytes), "type": "application/pdf",
+             "url": "https://cdn.example/f1", "createdAt": "2026-12-17"}]}, "location": {"files": {"nodes": []}}}}
+
+    def test_scan_skips_a_page_that_kills_the_child(self):
+        import tempfile
+        pdf_bytes = make_plan_pdf([(36, 24, ["FIRST FLOOR PLAN", f"A1.{i}"]) for i in range(4)])
+        real = plans._run_child
+
+        def flaky(cmd, job, tmpdir, timeout=60):
+            result = real(cmd, job, tmpdir, timeout)
+            if cmd == "scan" and job["start"] == 0:      # dies on page 3 after pages 1-2 were written
+                with open(job["out"]) as fh:
+                    lines = fh.read().splitlines()
+                with open(job["out"], "w") as fh:
+                    fh.write("\n".join(lines[:3]) + "\n" + '{"fi": 0, "ind')
+                return False, "it needed more than 300 MB of memory", 310.0
+            return result
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "p.pdf")
+            with open(path, "wb") as fh:
+                fh.write(pdf_bytes)
+            warnings = []
+            with mock.patch.object(plans, "_run_child", flaky):
+                head, pages, _ = plans._scan_in_children(path, "p.pdf", 0, tmp, warnings, {})
+        self.assertEqual(head["pages_total"], 4)
+        self.assertEqual([p["index"] for p in pages], [0, 1, 2, 3])
+        self.assertEqual([bool(p.get("heavy")) for p in pages], [False, False, True, False])
+        self.assertTrue(any("A3" not in w and "too heavy" in w for w in warnings))
+        plans.plan_layout(pages)
+        self.assertEqual(pages[2]["plan"][0], "skip")
+
+    def test_heavy_page_goes_in_as_a_pdf_cut(self):
+        pdf_bytes = make_plan_pdf([(36, 24, ["FIRST FLOOR PLAN", f"A1.{i}"]) for i in range(3)])
+        real = plans._run_child
+
+        def flaky(cmd, job, tmpdir, timeout=60):
+            result = real(cmd, job, tmpdir, timeout)
+            if cmd == "scan" and job["start"] == 0:       # page 2 kills the scan
+                with open(job["out"]) as fh:
+                    lines = fh.read().splitlines()
+                with open(job["out"], "w") as fh:
+                    fh.write("\n".join(lines[:2]) + "\n")
+                return False, "it needed more than 300 MB of memory", 310.0
+            return result
+        uploaded, deleted, seen = [], [], {}
+
+        def fake_upload(path, name):
+            from pypdf import PdfReader
+            uploaded.append(len(PdfReader(path).pages))
+            return "file_abc"
+
+        def fake_call(blocks):
+            seen["docs"] = [b for b in blocks if b["type"] == "document"]
+            seen["text"] = " ".join(b.get("text", "") for b in blocks)
+            return json.dumps({"rooms": []}), "end_turn", {"input_tokens": 10, "output_tokens": 10}, "claude-opus-5-5"
+        warnings = []
+        with mock.patch.object(plans, "_run_child", flaky):
+            out = plans.read_for_job("J", self._job("Plans.pdf", pdf_bytes), warnings,
+                                     download_fn=lambda url: pdf_bytes, call_fn=fake_call,
+                                     upload_fn=fake_upload, delete_fn=deleted.append)
+        self.assertTrue(out["used"])
+        self.assertEqual(uploaded, [1])                  # only the heavy page was cut out
+        self.assertEqual(seen["docs"][0]["source"], {"type": "file", "file_id": "file_abc"})
+        self.assertIn("page(s) 2 of the original file", seen["text"])
+        self.assertEqual(deleted, ["file_abc"])
+        shown = {p["page"]: p["shown"] for p in out["pages"]}
+        self.assertEqual(shown[2], "sent as PDF (too heavy to render here)")
+        self.assertNotIn("Plans.pdf p.2", out["not_shown"])
+
+    def test_file_that_wont_open_goes_in_whole(self):
+        pdf_bytes = make_plan_pdf([(36, 24, ["COVER", "A0.0"])])
+        real = plans._run_child
+
+        def flaky(cmd, job, tmpdir, timeout=60):
+            if cmd == "scan":
+                return False, "it needed more than 300 MB of memory", 310.0
+            return real(cmd, job, tmpdir, timeout)
+        seen = {}
+
+        def fake_call(blocks):
+            seen["blocks"] = blocks
+            return json.dumps({"rooms": []}), "end_turn", {"input_tokens": 10, "output_tokens": 10}, "claude-opus-5-5"
+        warnings = []
+        with mock.patch.object(plans, "_run_child", flaky):
+            out = plans.read_for_job("J", self._job("LA GRACE_COMMUNITY COTTAGES.pdf", pdf_bytes), warnings,
+                                     download_fn=lambda url: pdf_bytes, call_fn=fake_call,
+                                     upload_fn=lambda p, n: "file_x", delete_fn=lambda f: None)
+        self.assertTrue(out["used"])
+        self.assertEqual([b["type"] for b in seen["blocks"]], ["text", "document"])
+        self.assertTrue(out["files"][0]["sent_as_pdf"])
+        self.assertIn("(? pages)", plans.scope_text(out))
+
+    def test_takeoff_retries_without_the_pdf(self):
+        pdf_bytes = make_plan_pdf([(36, 24, ["FIRST FLOOR PLAN", f"A1.{i}"]) for i in range(2)])
+        real = plans._run_child
+        calls = []
+
+        def flaky(cmd, job, tmpdir, timeout=60):
+            result = real(cmd, job, tmpdir, timeout)
+            if cmd == "scan" and job["start"] == 0:       # page 2 kills the scan
+                with open(job["out"]) as fh:
+                    lines = fh.read().splitlines()
+                with open(job["out"], "w") as fh:
+                    fh.write("\n".join(lines[:2]) + "\n")
+                return False, "it needed more than 300 MB of memory", 310.0
+            return result
+
+        def fake_call(blocks):
+            calls.append(sum(1 for b in blocks if b["type"] == "document"))
+            if len(calls) == 1:
+                raise plans.PlanError("HTTP 400 bad document")
+            return json.dumps({"rooms": []}), "end_turn", {"input_tokens": 10, "output_tokens": 10}, "claude-opus-5-5"
+        warnings, deleted = [], []
+        with mock.patch.object(plans, "_run_child", flaky):
+            out = plans.read_for_job("J", self._job("Cottage Plans.pdf", pdf_bytes), warnings,
+                                     download_fn=lambda url: pdf_bytes, call_fn=fake_call,
+                                     upload_fn=lambda p, n: "file_x", delete_fn=deleted.append)
+        self.assertEqual(calls, [1, 0])
+        self.assertTrue(any("retried without them" in w for w in warnings))
+        self.assertTrue(out["used"])
+        self.assertEqual(deleted, ["file_x"])
 
 
 class Checks(unittest.TestCase):

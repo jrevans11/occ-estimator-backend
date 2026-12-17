@@ -48,11 +48,18 @@ TILE_W, TILE_H = 1988, 1344        # <= 2000 px a side and 71x48 = 3408 visual t
 OVERLAP = 0.08
 MAX_TOKENS = 32000
 DOWNLOAD_TIMEOUT = 90
+# Sheets pdfium can't handle within the cap are cut out with pypdf and sent to
+# Claude as the PDF itself (Files API), so Claude reads them directly.
+MAX_PDF_FALLBACK_PAGES = 40
+FILES_API_BETA = "files-api-2025-04-14"
 # The PDF reader runs in a child process so a heavy sheet can't take the
 # server down (Render's 512 MB plan). The child is killed past CHILD_RSS_MB of
 # real memory, and can't reserve more than CHILD_AS_MB of address space.
-CHILD_RSS_MB = int(os.environ.get("BALLPARK_PLANS_CHILD_MB", "180"))
-CHILD_AS_MB = int(os.environ.get("BALLPARK_PLANS_CHILD_AS_MB", "400"))
+# Measured Dec 17 2026: the web process sits near 45 MB, so a 300 MB child
+# still leaves the server well under 512 MB. (180 MB was too tight to open the
+# 11 MB La Grace plan set.)
+CHILD_RSS_MB = int(os.environ.get("BALLPARK_PLANS_CHILD_MB", "300"))
+CHILD_AS_MB = int(os.environ.get("BALLPARK_PLANS_CHILD_AS_MB", "700"))
 CHILD_TIMEOUT = 300
 MAX_CHILD_RESTARTS = 4
 _CHILD_LOCK = threading.Lock()      # one plan reader per server at a time
@@ -294,33 +301,44 @@ def _px_per_ft(p, dpi):
 # (a huge embedded photo or scan), the child dies, not the server: that page
 # goes in as text only and the child restarts on the next page.
 
-def scan_pages(pdf, name, file_index):
-    """Size, text layer, kind, scales and sheet number for each page (no rendering)."""
-    pages = []
-    n = len(pdf)
-    for i in range(min(n, MAX_PAGES_PER_FILE)):
-        page = pdf[i]
+def page_record(name, file_index, i, w_pt, h_pt, text):
+    text = re.sub(r"[ \t]+", " ", text or "").strip()
+    return {"fi": file_index, "index": i, "file": name, "page": i + 1, "w_pt": w_pt, "h_pt": h_pt,
+            "w_in": w_pt / 72, "h_in": h_pt / 72, "text": text[:MAX_TEXT_PER_PAGE],
+            "kind": classify(text), "scales": scales(text), "sheet": sheet_number(text)}
+
+
+def scan_one(pdf, i, name, file_index):
+    """Size, text layer, kind, scales and sheet number for one page (no rendering)."""
+    page = pdf[i]
+    try:
+        w_pt, h_pt = page.get_size()
         try:
-            w_pt, h_pt = page.get_size()
-            try:
-                tp = page.get_textpage()
-                text = tp.get_text_range() or ""
-                tp.close()
-            except Exception:
-                text = ""
-        finally:
-            page.close()
-        text = re.sub(r"[ \t]+", " ", text).strip()
-        pages.append({"fi": file_index, "index": i, "file": name, "page": i + 1, "w_pt": w_pt, "h_pt": h_pt,
-                      "w_in": w_pt / 72, "h_in": h_pt / 72, "text": text[:MAX_TEXT_PER_PAGE],
-                      "kind": classify(text), "scales": scales(text), "sheet": sheet_number(text)})
+            tp = page.get_textpage()
+            text = tp.get_text_range() or ""
+            tp.close()
+        except Exception:
+            text = ""
+    finally:
+        page.close()
+    return page_record(name, file_index, i, w_pt, h_pt, text)
+
+
+def scan_pages(pdf, name, file_index):
+    """scan_one for every page (in-process; tests and local use)."""
+    n = len(pdf)
+    pages = [scan_one(pdf, i, name, file_index) for i in range(min(n, MAX_PAGES_PER_FILE))]
     return pages, max(0, n - MAX_PAGES_PER_FILE)
 
 
 def plan_layout(pages):
     """Detail tiles in priority order while at least one image stays for every
     later page; otherwise an overview; otherwise skip. Sets p["plan"]."""
-    order = sorted(range(len(pages)), key=lambda k: (PRIORITY[pages[k]["kind"]], k))
+    for p in pages:
+        if p.get("heavy"):                  # killed the reader while scanning: goes as a PDF instead
+            p["plan"] = ["skip", 0, 0]
+    order = sorted((k for k in range(len(pages)) if not pages[k].get("heavy")),
+                   key=lambda k: (PRIORITY[pages[k]["kind"]], k))
     used = 0
     for n, k in enumerate(order):
         p = pages[k]
@@ -389,9 +407,13 @@ def build_blocks(pages, rendered, failed=()):
         label = _label(p)
         text = p["text"][:max(0, text_left)]
         text_left -= len(text)
+        if p.get("pdf_sent"):               # read by Claude from the PDF itself (document block)
+            p["shown"] = "sent as PDF (too heavy to render here)"
+            continue
         images, shown = rendered.get(n) or ([], None)
         if not images:
-            why = "too heavy to render within the memory limit" if n in failed else "too many sheets"
+            why = ("too heavy to render within the memory limit" if n in failed or p.get("heavy")
+                   else "too many sheets")
             not_shown.append(label)
             p["shown"] = f"not shown ({why})"
             if text:
@@ -452,16 +474,20 @@ def _child(cmd, job_path):
     import pypdfium2 as pdfium
     with open(job_path) as fh:
         job = json.load(fh)
-    if cmd == "scan":                                   # one file
+    if cmd == "scan":                   # one file, pages from job["start"] on, one JSON line each
         pdf = pdfium.PdfDocument(job["path"])
         try:
-            sizes = [list(pdf.get_page_size(i)) for i in range(min(len(pdf), 5))]
-            pages, cut = scan_pages(pdf, job["name"], job["fi"])
-            out = {"pages_total": len(pdf), "sizes": sizes, "pages": pages, "cut": cut}
+            n = len(pdf)
+            with open(job["out"], "a") as man:
+                if job.get("start", 0) == 0:
+                    sizes = [list(pdf.get_page_size(i)) for i in range(min(n, MAX_PAGES_PER_FILE))]
+                    man.write(json.dumps({"head": True, "pages_total": n, "sizes": sizes}) + "\n")
+                    man.flush()
+                for i in range(job.get("start", 0), min(n, MAX_PAGES_PER_FILE)):
+                    man.write(json.dumps(scan_one(pdf, i, job["name"], job["fi"])) + "\n")
+                    man.flush()
         finally:
             pdf.close()
-        with open(job["out"], "w") as fh:
-            json.dump(out, fh)
         return 0
     if cmd == "render":                                 # pages from job["start"] on
         pages, total, docs = job["pages"], job["total"], {}
@@ -498,6 +524,27 @@ def _child(cmd, job_path):
                     d.close()
         return 0
     return 2
+
+
+def _extract_child(job):
+    """Child step (pypdf, no rendering): copy the listed pages (0-based; None =
+    the first MAX_PDF_FALLBACK_PAGES) into a new PDF at job["out"]."""
+    _cap_own_memory()
+    from pypdf import PdfReader, PdfWriter
+    reader = PdfReader(job["path"])
+    n = len(reader.pages)
+    idx = job.get("pages")
+    if idx is None:
+        idx = list(range(min(n, MAX_PDF_FALLBACK_PAGES)))
+    idx = [i for i in idx if 0 <= i < n][:MAX_PDF_FALLBACK_PAGES]
+    writer = PdfWriter()
+    for i in idx:
+        writer.add_page(reader.pages[i])
+    with open(job["out"], "wb") as fh:
+        writer.write(fh)
+    with open(job["out"] + ".json", "w") as fh:
+        json.dump({"pages_total": n, "pages": idx}, fh)
+    return 0
 
 
 def _rss_mb(pid):
@@ -596,6 +643,163 @@ def _render_in_children(paths, pages, tmpdir, warnings, stats):
     return rendered, failed
 
 
+def _scan_in_children(path, name, fi, tmpdir, warnings, stats):
+    """Scan one file in capped children, one page per line. A page that kills
+    the child is marked heavy (it goes to Claude as the PDF itself) and the
+    child restarts on the next page. Returns (head, pages, reason) where head is
+    None when the file couldn't be opened at all."""
+    head, pages, n0, restarts, reason = None, [], 0, 0, None
+    while True:
+        manifest = os.path.join(tmpdir, f"scan_{fi}_{restarts}.jsonl")
+        ok, reason, peak = _run_child("scan", {"path": path, "name": name, "fi": fi, "out": manifest,
+                                               "start": n0}, tmpdir)
+        stats["peak_mb"] = max(stats.get("peak_mb", 0), peak)
+        try:
+            with open(manifest) as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                break                                   # cut off mid-line when the child died
+            if rec.get("head"):
+                head = rec
+            else:
+                pages.append(rec)
+                n0 = rec["index"] + 1
+        if head is None:
+            return None, [], reason
+        last = min(head["pages_total"], MAX_PAGES_PER_FILE)
+        if ok or n0 >= last:
+            return head, pages, None
+        w, h = (head["sizes"][n0] if n0 < len(head["sizes"]) else (0, 0))
+        bad = page_record(name, fi, n0, w, h, "")
+        bad["heavy"] = True
+        pages.append(bad)
+        warnings.append(f"Plans: {_label(bad)} was too heavy for the image reader ({reason}); "
+                        "it was sent to Claude as the PDF page itself.")
+        n0 += 1
+        restarts += 1
+        if n0 >= last:
+            return head, pages, None
+        if restarts >= MAX_CHILD_RESTARTS:
+            for i in range(n0, last):
+                w, h = head["sizes"][i] if i < len(head["sizes"]) else (0, 0)
+                rec = page_record(name, fi, i, w, h, "")
+                rec["heavy"] = True
+                pages.append(rec)
+            warnings.append(f"Plans: '{name}' kept stopping the image reader; its last {last - n0} page(s) "
+                            "were sent to Claude as the PDF itself.")
+            return head, pages, None
+
+
+def _upload_file(path, filename, timeout=300):
+    """Stream a PDF from disk to the Anthropic Files API; returns its file_id."""
+    import http.client
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key:
+        raise PlanError("ANTHROPIC_API_KEY is not set on this server")
+    boundary = "----OCCPlans" + os.urandom(12).hex()
+    safe = re.sub(r'[^A-Za-z0-9._ -]', "_", filename or "plans.pdf")
+    pre = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe}\"\r\n"
+           "Content-Type: application/pdf\r\n\r\n").encode()
+    post = f"\r\n--{boundary}--\r\n".encode()
+    size = os.path.getsize(path)
+    conn = http.client.HTTPSConnection("api.anthropic.com", timeout=timeout)
+    try:
+        conn.putrequest("POST", "/v1/files")
+        conn.putheader("x-api-key", key)
+        conn.putheader("anthropic-version", "2023-06-01")
+        conn.putheader("anthropic-beta", FILES_API_BETA)
+        conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+        conn.putheader("Content-Length", str(len(pre) + size + len(post)))
+        conn.endheaders()
+        conn.send(pre)
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        conn.send(post)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", "replace")
+    finally:
+        conn.close()
+    if resp.status >= 300:
+        raise PlanError(f"Files API upload answered HTTP {resp.status}: {body[:300]}")
+    try:
+        return json.loads(body)["id"]
+    except (ValueError, KeyError):
+        raise PlanError("Files API upload gave no file id")
+
+
+def _delete_file(file_id, timeout=30):
+    """Best effort: remove an uploaded plan PDF once the takeoff is done."""
+    import http.client
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key or not file_id:
+        return
+    conn = http.client.HTTPSConnection("api.anthropic.com", timeout=timeout)
+    try:
+        conn.request("DELETE", f"/v1/files/{file_id}", headers={
+            "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-beta": FILES_API_BETA})
+        conn.getresponse().read()
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+
+def pdf_fallback_blocks(heavy, tmpdir, warnings, stats, upload_fn=None):
+    """heavy: [{"path", "name", "fi", "pages": [0-based] or None (whole file), "labels": [...]}].
+    Cuts those pages out with pypdf (capped child) and uploads them. Returns
+    (blocks, file_ids, sent) where sent is {(fi, index)} of pages now in a PDF block
+    (index None = the whole file)."""
+    blocks, file_ids, sent = [], [], set()
+    for h in heavy:
+        out = os.path.join(tmpdir, f"cut_{h['fi']}.pdf")
+        ok, reason, peak = _run_child("extract", {"path": h["path"], "pages": h["pages"], "out": out}, tmpdir)
+        stats["peak_mb"] = max(stats.get("peak_mb", 0), peak)
+        upload_path, idx, total = out, h["pages"], None
+        if ok:
+            try:
+                with open(out + ".json") as fh:
+                    meta = json.load(fh)
+                idx, total = meta["pages"], meta["pages_total"]
+            except (OSError, ValueError, KeyError):
+                ok = False
+        if not ok:
+            if h["pages"] is not None or os.path.getsize(h["path"]) > 30_000_000:
+                warnings.append(f"Plans: couldn't cut the heavy pages out of '{h['name']}' ({reason}); "
+                                "those pages went in as text only. Check them by hand.")
+                continue
+            upload_path, idx = h["path"], None          # whole file as it is
+        try:
+            file_id = (upload_fn or _upload_file)(upload_path, h["name"])
+        except Exception as e:
+            warnings.append(f"Plans: couldn't send '{h['name']}' to Claude as a PDF ({e}); "
+                            "its heavy pages went in as text only. Check them by hand.")
+            continue
+        file_ids.append(file_id)
+        if idx is None or h["pages"] is None:
+            what = (f"the whole file ({total} pages; only the first {len(idx)} included)"
+                    if total and idx and total > len(idx) else "the whole file")
+            for i in (idx or [None]):
+                sent.add((h["fi"], i))
+        else:
+            what = "page(s) " + ", ".join(str(i + 1) for i in idx) + " of the original file, in that order"
+            sent.update((h["fi"], i) for i in idx)
+        blocks.append({"type": "text", "text": (
+            f"=== PDF: {h['name']}, {what} ===\nThese sheets were too heavy for our image renderer, so this is "
+            "the PDF itself. Read them the same way as the images: cite them by sheet number, or as "
+            f"\"{h['name']} p.N\" using the ORIGINAL page number.")})
+        blocks.append({"type": "document", "source": {"type": "file", "file_id": file_id}, "title": h["name"]})
+    return blocks, file_ids, sent
+
+
 def download_to(url, path, limit=MAX_FILE_BYTES):
     """Stream a file to disk (never all in memory)."""
     req = urllib.request.Request(url, headers={"User-Agent": "occ-estimator"})
@@ -673,15 +877,17 @@ def call_takeoff(blocks, attempts=3):
             "messages": [{"role": "user", "content": blocks + [{"type": "text", "text": "Write the JSON now."}]}],
             "output_config": {"effort": "high"}, "fallbacks": "default"}
     betas = [qp.FALLBACK_BETA]
+    if any(b.get("type") == "document" for b in blocks):
+        betas.append(FILES_API_BETA)
     last = None
     for attempt in range(1, attempts + 1):
         try:
             return qp._post_stream(body, betas)
         except qp.ClaudeError as e:
             last = e
-            if "fallback" in str(e).lower() and betas:
+            if "fallback" in str(e).lower() and qp.FALLBACK_BETA in betas:
                 body.pop("fallbacks", None)
-                betas = []
+                betas = [b for b in betas if b != qp.FALLBACK_BETA]
                 continue
             if not e.retryable or attempt == attempts:
                 break
@@ -799,7 +1005,8 @@ def _empty(note=None, **extra):
     return out
 
 
-def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=None):
+def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=None,
+                 upload_fn=None, delete_fn=None):
     """Read the job's plans. Never raises: problems go to warnings and the
     result says used=False. PDFs are streamed to a temp folder and every pdfium
     step runs in a memory-capped child process, one at a time per server."""
@@ -816,10 +1023,10 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
 
     stats = {}
     with _CHILD_LOCK, tempfile.TemporaryDirectory(prefix="plans_") as tmpdir:
-        paths, pages, used_files = [], [], []
-        for f in chosen:
+        paths, pages, used_files, heavy = [], [], [], []
+        for k, f in enumerate(chosen):
             name = f.get("name")
-            path = os.path.join(tmpdir, f"file_{len(paths)}.pdf")
+            path = os.path.join(tmpdir, f"file_{k}.pdf")
             try:
                 if download_fn:
                     with open(path, "wb") as fh:
@@ -829,29 +1036,42 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
             except Exception as e:
                 warnings.append(f"Couldn't download plan file '{name}': {e}")
                 continue
-            out = os.path.join(tmpdir, f"scan_{len(paths)}.json")
-            ok, reason, peak = _run_child("scan", {"path": path, "name": name, "fi": len(paths), "out": out}, tmpdir)
-            stats["peak_mb"] = max(stats.get("peak_mb", 0), peak)
-            if not ok:
-                warnings.append(f"Couldn't open '{name}' as a PDF: {reason}.")
+            named_plan = any(w in (name or "").lower() for w in PLAN_NAME_WORDS)
+            fi = len(paths)
+            head, fpages, reason = _scan_in_children(path, name, fi, tmpdir, warnings, stats)
+            if head is None:
+                if not named_plan:
+                    warnings.append(f"Couldn't open '{name}' as a PDF: {reason}.")
+                    continue
+                warnings.append(f"Plans: '{name}' was too heavy for the image reader ({reason}); "
+                                "it was sent to Claude as the PDF itself.")
+                heavy.append({"path": path, "name": name, "fi": f"x{k}", "pages": None})
+                used_files.append({"name": name, "pages": None, "uploaded": f.get("createdAt"), "sent_as_pdf": True})
                 continue
-            with open(out) as fh:
-                scan = json.load(fh)
-            if not any(plan_like(w, h) for w, h in scan["sizes"]) and \
-                    not any(w in (name or "").lower() for w in PLAN_NAME_WORDS):
+            sizes = head["sizes"]
+            if not any(plan_like(w, h) for w, h in sizes) and not named_plan:
                 skipped.append(f"{name} (letter-size pages, not a plan set)")
                 continue
-            if scan["cut"]:
+            cut = max(0, head["pages_total"] - MAX_PAGES_PER_FILE)
+            if cut:
                 warnings.append(f"Plans: only the first {MAX_PAGES_PER_FILE} pages of '{name}' were read "
-                                f"({scan['cut']} more not read).")
+                                f"({cut} more not read).")
             paths.append(path)
-            pages += scan["pages"]
-            used_files.append({"name": name, "pages": scan["pages_total"], "uploaded": f.get("createdAt")})
-        if not pages:
+            pages += fpages
+            hv = [q["index"] for q in fpages if q.get("heavy")]
+            if hv:
+                heavy.append({"path": path, "name": name, "fi": fi, "pages": hv})
+            used_files.append({"name": name, "pages": head["pages_total"], "uploaded": f.get("createdAt")})
+        if not pages and not heavy:
             return _empty("No readable plan PDFs on the job.", skipped=skipped)
         plan_layout(pages)
-        rendered, failed = _render_in_children(paths, pages, tmpdir, warnings, stats)
+        rendered, failed = _render_in_children(paths, pages, tmpdir, warnings, stats) if pages else ({}, set())
+        doc_blocks, file_ids, sent = pdf_fallback_blocks(heavy, tmpdir, warnings, stats, upload_fn)
+        for p in pages:
+            if (p["fi"], p["index"]) in sent:
+                p["pdf_sent"] = True
     blocks, not_shown = build_blocks(pages, rendered, failed)
+    blocks = doc_blocks + blocks
     rendered = None
 
     page_list = [{"file": p["file"], "page": p["page"], "sheet": p.get("sheet"), "kind": p["kind"],
@@ -861,19 +1081,30 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
     if too_many:
         warnings.append(f"Plans: {len(too_many)} sheet(s) weren't shown as images (too many sheets): "
                         + ", ".join(_label(p) for p in too_many[:8]) + ("..." if len(too_many) > 8 else ""))
-    if not any(b["type"] == "image" for b in blocks) and not any(p["text"] for p in pages):
+    if not any(b["type"] in ("image", "document") for b in blocks) and not any(p["text"] for p in pages):
         warnings.append("Plans: no sheet could be read (no images and no text). The budget was built without them.")
+        _cleanup_files(file_ids, delete_fn)
         return _empty("nothing readable", files=used_files, skipped=skipped, pages=page_list, not_shown=not_shown)
     try:
-        text, stop, usage, served = (call_fn or call_takeoff)(blocks)
-        if stop == "max_tokens":
-            raise PlanError("the plan takeoff was cut off (max tokens)")
+        try:
+            text, stop, usage, served = _takeoff(blocks, call_fn)
+        except Exception as e:
+            if not file_ids:
+                raise
+            # The PDF pages may be what broke it: try once more with the images and text only.
+            warnings.append(f"Plans: the takeoff failed with the PDF pages included ({e}); "
+                            "retried without them, so those sheets went in as text only.")
+            blocks = [b for b in blocks if b["type"] != "document" and not b.get("text", "").startswith("=== PDF:")]
+            if not blocks:
+                raise
+            text, stop, usage, served = _takeoff(blocks, call_fn)
         takeoff = parse_takeoff(text)
     except Exception as e:
         warnings.append(f"The plans were found but couldn't be read: {e}. The budget was built without them.")
         return _empty("takeoff failed", files=used_files, skipped=skipped, pages=page_list, not_shown=not_shown)
     finally:
         blocks = None
+        _cleanup_files(file_ids, delete_fn)
     try:
         cost = qp.run_cost(usage, served)
     except Exception:
@@ -884,6 +1115,21 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
             "takeoff": takeoff, "flags": flags, "cost_usd": cost, "model": served, "note": None,
             "reader_peak_mb": round(stats.get("peak_mb", 0))}
 
+def _takeoff(blocks, call_fn):
+    text, stop, usage, served = (call_fn or call_takeoff)(blocks)
+    if stop == "max_tokens":
+        raise PlanError("the plan takeoff was cut off (max tokens)")
+    return text, stop, usage, served
+
+
+def _cleanup_files(file_ids, delete_fn=None):
+    for fid in file_ids or ():
+        try:
+            (delete_fn or _delete_file)(fid)
+        except Exception:
+            pass
+
+
 def scope_text(plans):
     """The takeoff as a block for the scope extraction (ballpark_scope)."""
     if not plans or not plans.get("used") or not plans.get("takeoff"):
@@ -893,7 +1139,7 @@ def scope_text(plans):
     body = json.dumps(t, indent=1)[:40000]
     flags = plans.get("flags") or []
     lines = ["PLAN TAKEOFF (read from the plan PDFs stored in JobTread: "
-             + "; ".join(f"{f['name']} ({f['pages']} pages)" for f in plans.get("files") or []) + ").",
+             + "; ".join(f"{f['name']} ({f['pages'] or '?'} pages)" for f in plans.get("files") or []) + ").",
              "Every value says its sheet and how it was found. printed/dimension/schedule/count values were read "
              "off the plans; scaled/estimated values are not.",
              body]
@@ -905,5 +1151,8 @@ def scope_text(plans):
 
 if __name__ == "__main__":          # the capped child process (see _run_child)
     import sys
+    if sys.argv[1] == "extract":
+        with open(sys.argv[2]) as fh:
+            sys.exit(_extract_child(json.load(fh)))
     sys.exit(_child(sys.argv[1], sys.argv[2]))
 
