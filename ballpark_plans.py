@@ -629,8 +629,8 @@ def _render_in_children(paths, pages, tmpdir, warnings, stats):
             break
         bad = last + 1
         failed.add(bad)
-        warnings.append(f"Plans: {_label(pages[bad])} couldn't be turned into an image because {reason or 'the reader stopped'}; "
-                        "it was sent to Claude as the PDF page itself.")
+        warnings.append(f"Plans: {_label(pages[bad])} was too big to turn into a picture, so it was read "
+                        "as the PDF page instead.")
         n0 = bad + 1
         restarts += 1
         if restarts >= MAX_CHILD_RESTARTS and n0 < len(pages):
@@ -923,6 +923,26 @@ def _where(m):
     return f" ({m.get('sheet')})" if isinstance(m, dict) and m.get("sheet") else ""
 
 
+_UNITS = {"sf": "SF", "lf": "LF", "ft": "ft", "sy": "SY", "cy": "CY"}
+
+
+def _plain_path(path):
+    """'buildings[Duplex].total_under_roof_sf' -> 'Total under roof SF';
+    'rooms[Kitchen].width_ft' -> 'Kitchen width ft'. Building and level names
+    are dropped (the flag is read for one job), room names are kept."""
+    words = []
+    for key, name in re.findall(r"([A-Za-z_]+)(?:\[([^\]]*)\])?", path or ""):
+        if key in ("buildings", "levels"):
+            continue
+        if key == "rooms":
+            if name:
+                words.append(name)
+            continue
+        words.extend(_UNITS.get(w, w) for w in key.split("_") if w)
+    text = " ".join(words) or "A size"
+    return text[0].upper() + text[1:]
+
+
 def _walk_measures(node, path=""):
     if isinstance(node, dict):
         if "method" in node and "value" in node:
@@ -982,8 +1002,11 @@ def check(takeoff):
     guessed = [(p, m) for p, m in _walk_measures(takeoff) if m.get("method") in ("scaled", "estimated")
                and m.get("value") not in (None, "")]
     for p, m in guessed[:25]:
-        flags.append(f"Plans estimate (not a printed number): {p} = {m.get('value')} by {m.get('method')}"
-                     f"{_where(m)}{' - ' + m['note'] if m.get('note') else ''}.")
+        how = "measured off the drawing" if m.get("method") == "scaled" else "estimated"
+        sheet = f" on {m['sheet']}" if m.get("sheet") else ""
+        note = str(m.get("note") or "").strip().rstrip(".")
+        flags.append(f"{_plain_path(p)}: about {m.get('value')} ({how}{sheet})."
+                     f"{' ' + note + '.' if note else ''}")
     if len(guessed) > 25:
         flags.append(f"Plans: {len(guessed) - 25} more values were scaled or estimated.")
     for c in takeoff.get("conflicts") or []:
