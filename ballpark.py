@@ -450,7 +450,8 @@ def apply(payload, jobtread_query, org_id, start_thread=None):
         raise BallparkError("phases must be a list of phase numbers.")
     if (run.get("apply") or {}).get("state") == "running":
         raise BallparkError("A replacement is already running on this job.", 409)
-    items = ballpark_compare.fetch_items(jobtread_query, job["id"], ballpark_apply.APPLY_NODES)
+    items = ballpark_compare.fetch_items(jobtread_query, job["id"], ballpark_apply.APPLY_NODES,
+                                           max_pages=100, page_size=20)
     try:
         plan = ballpark_apply.make_plan(run, items, phases)
     except ballpark_apply.ApplyError as e:

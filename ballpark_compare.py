@@ -63,12 +63,12 @@ def _group_nodes(depth=4):
     return group
 
 
-def fetch_items(jobtread_query, job_id, extra_nodes=None, max_pages=40):
+def fetch_items(jobtread_query, job_id, extra_nodes=None, max_pages=40, page_size=50):
     """The job's budget lines (not estimate copies), with their group chain."""
     nodes = dict(ITEM_NODES, costGroup=_group_nodes(), **(extra_nodes or {}))
     items, page = [], None
     for _ in range(max_pages):
-        args = {"size": 50, "where": [["document", "id"], None]}
+        args = {"size": page_size, "where": [["document", "id"], None]}
         if page:
             args["page"] = page
         resp = jobtread_query({"job": {"$": {"id": job_id}, "costItems": {"$": args, "nodes": nodes, "nextPage": {}}}})
