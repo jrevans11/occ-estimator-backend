@@ -3,7 +3,8 @@
 For a job whose files (or its location's files) include plan sets, this:
   1. picks the plan PDFs (skips inspection reports, estimates, contracts and
      duplicate uploads);
-  2. renders every sheet with pdfium as sharp grayscale images. Floor plans
+  2. renders every sheet with pdfium as sharp grayscale images, in a child
+     process with a memory cap, one page at a time. Floor plans
      and window/door schedules are cut into overlapping 150 dpi tiles so
      small dimension text stays readable; other sheets get fewer pixels;
   3. keeps each page's PDF text layer and any printed scale (1/4" = 1'-0");
@@ -27,6 +28,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -46,6 +48,14 @@ TILE_W, TILE_H = 1988, 1344        # <= 2000 px a side and 71x48 = 3408 visual t
 OVERLAP = 0.08
 MAX_TOKENS = 32000
 DOWNLOAD_TIMEOUT = 90
+# The PDF reader runs in a child process so a heavy sheet can't take the
+# server down (Render's 512 MB plan). The child is killed past CHILD_RSS_MB of
+# real memory, and can't reserve more than CHILD_AS_MB of address space.
+CHILD_RSS_MB = int(os.environ.get("BALLPARK_PLANS_CHILD_MB", "180"))
+CHILD_AS_MB = int(os.environ.get("BALLPARK_PLANS_CHILD_AS_MB", "400"))
+CHILD_TIMEOUT = 300
+MAX_CHILD_RESTARTS = 4
+_CHILD_LOCK = threading.Lock()      # one plan reader per server at a time
 
 DETAIL_DPI = {"floor_plan": 150, "schedule": 150, "no_text": 110, "elevation": 100,
               "foundation": 100, "site": 100, "roof": 100}
@@ -278,15 +288,19 @@ def _px_per_ft(p, dpi):
     return ""
 
 
-def plan_images(docs):
-    """Pick and render images for every page. docs: [{name, pdf}] with an open
-    pypdfium2 document. Returns (pages, blocks, not_shown) where blocks is the
-    content list for Claude (caption text + image blocks)."""
+# ── Pages: scan, plan, render ────────────────────────────────────────────────
+# All pdfium work runs in a child process (see _run_child) with a memory cap,
+# one page at a time, each page closed before the next. If a page is too heavy
+# (a huge embedded photo or scan), the child dies, not the server: that page
+# goes in as text only and the child restarts on the next page.
+
+def scan_pages(pdf, name, file_index):
+    """Size, text layer, kind, scales and sheet number for each page (no rendering)."""
     pages = []
-    for d in docs:
-        pdf = d["pdf"]
-        for i in range(min(len(pdf), MAX_PAGES_PER_FILE)):
-            page = pdf[i]
+    n = len(pdf)
+    for i in range(min(n, MAX_PAGES_PER_FILE)):
+        page = pdf[i]
+        try:
             w_pt, h_pt = page.get_size()
             try:
                 tp = page.get_textpage()
@@ -294,16 +308,18 @@ def plan_images(docs):
                 tp.close()
             except Exception:
                 text = ""
-            text = re.sub(r"[ \t]+", " ", text).strip()
-            kind = classify(text)
-            pages.append({"doc": d, "index": i, "file": d["name"], "page": i + 1, "w_pt": w_pt, "h_pt": h_pt,
-                          "w_in": w_pt / 72, "h_in": h_pt / 72, "text": text[:MAX_TEXT_PER_PAGE], "kind": kind,
-                          "scales": scales(text), "sheet": sheet_number(text)})
-        if len(pdf) > MAX_PAGES_PER_FILE:
-            d["cut_pages"] = len(pdf) - MAX_PAGES_PER_FILE
+        finally:
+            page.close()
+        text = re.sub(r"[ \t]+", " ", text).strip()
+        pages.append({"fi": file_index, "index": i, "file": name, "page": i + 1, "w_pt": w_pt, "h_pt": h_pt,
+                      "w_in": w_pt / 72, "h_in": h_pt / 72, "text": text[:MAX_TEXT_PER_PAGE],
+                      "kind": classify(text), "scales": scales(text), "sheet": sheet_number(text)})
+    return pages, max(0, n - MAX_PAGES_PER_FILE)
 
-    # Plan the images: detail tiles in priority order while at least one image
-    # stays for every later page; otherwise an overview; otherwise skip.
+
+def plan_layout(pages):
+    """Detail tiles in priority order while at least one image stays for every
+    later page; otherwise an overview; otherwise skip. Sets p["plan"]."""
     order = sorted(range(len(pages)), key=lambda k: (PRIORITY[pages[k]["kind"]], k))
     used = 0
     for n, k in enumerate(order):
@@ -313,66 +329,287 @@ def plan_images(docs):
         if dpi:
             cols, rows, _, _, _ = tile_grid(p["w_in"], p["h_in"], dpi)
             if cols * rows > 1 and used + cols * rows + min(later, MAX_IMAGES) <= MAX_IMAGES:
-                p["plan"] = ("tiles", dpi, cols * rows)
+                p["plan"] = ["tiles", dpi, cols * rows]
                 used += cols * rows
                 continue
         if used + 1 <= MAX_IMAGES:
-            p["plan"] = ("overview", overview_dpi(p["w_in"], p["h_in"]), 1)
+            p["plan"] = ["overview", overview_dpi(p["w_in"], p["h_in"]), 1]
             used += 1
         else:
-            p["plan"] = ("skip", 0, 0)
+            p["plan"] = ["skip", 0, 0]
 
-    blocks, not_shown, total_bytes = [], [], 0
-    text_left = MAX_TEXT_TOTAL
-    for n, p in enumerate(pages):      # in file and page order, so sheets read naturally
-        mode, dpi, _ = p["plan"]
-        label = f"{p['file']} page {p['page']}" + (f" ({p['sheet']})" if p.get("sheet") else "")
-        text = p["text"][:max(0, text_left)]
-        text_left -= len(text)
-        later = sum(1 for q in pages[n + 1:] if q["plan"][0] != "skip")
-        budget = MAX_IMAGE_BYTES - total_bytes - later * RESERVE_PER_PAGE
-        images = []
-        page = p["doc"]["pdf"][p["index"]] if mode != "skip" else None
-        if mode == "tiles":
-            cols, rows, dpi2, _, _ = tile_grid(p["w_in"], p["h_in"], dpi)
-            size = 0
-            for r, c, pil in render_tiles(page, p["w_pt"], p["h_pt"], dpi2):
-                media, data = _encode(pil)
-                pil.close()
-                size += len(data)
-                if size > budget:
-                    images = []
-                    break
-                images.append((f"{label}: tile row {r + 1} col {c + 1} of {rows}x{cols} (tiles overlap about "
-                               f"8%), {dpi2:.0f} dpi." + _px_per_ft(p, dpi2), media, data))
-            if images:
-                p["shown"] = f"{rows}x{cols} tiles at {dpi2:.0f} dpi"
-            else:
-                mode, dpi = "overview", overview_dpi(p["w_in"], p["h_in"])
-        if mode == "overview":
-            pil = _render(page, dpi / 72)
+
+def _label(p):
+    return f"{p['file']} page {p['page']}" + (f" ({p['sheet']})" if p.get("sheet") else "")
+
+
+def _budgets(pages, n, total_bytes):
+    """(bytes for this page's tiles, bytes for an overview) once later pages keep their reserve."""
+    later = sum(1 for q in pages[n + 1:] if q["plan"][0] != "skip")
+    room = MAX_IMAGE_BYTES - total_bytes
+    return room - later * RESERVE_PER_PAGE, room
+
+
+def render_page(page, p, tile_budget, room):
+    """Images for one page: [(caption, media, bytes)] and how it was shown."""
+    mode, dpi, _ = p["plan"]
+    label = _label(p)
+    images = []
+    if mode == "tiles":
+        cols, rows, dpi2, _, _ = tile_grid(p["w_in"], p["h_in"], dpi)
+        size = 0
+        for r, c, pil in render_tiles(page, p["w_pt"], p["h_pt"], dpi2):
             media, data = _encode(pil)
             pil.close()
-            if len(data) <= MAX_IMAGE_BYTES - total_bytes:
-                images = [(f"{label}: whole sheet at {dpi:.0f} dpi." + _px_per_ft(p, dpi), media, data)]
-                p["shown"] = f"whole sheet at {dpi:.0f} dpi"
+            size += len(data)
+            if size > tile_budget:
+                images = []
+                break
+            images.append((f"{label}: tile row {r + 1} col {c + 1} of {rows}x{cols} (tiles overlap about "
+                           f"8%), {dpi2:.0f} dpi." + _px_per_ft(p, dpi2), media, data))
+        if images:
+            return images, f"{rows}x{cols} tiles at {dpi2:.0f} dpi"
+        mode, dpi = "overview", overview_dpi(p["w_in"], p["h_in"])
+    if mode == "overview":
+        pil = _render(page, dpi / 72)
+        media, data = _encode(pil)
+        pil.close()
+        if len(data) <= room:
+            return [(f"{label}: whole sheet at {dpi:.0f} dpi." + _px_per_ft(p, dpi), media, data)], \
+                f"whole sheet at {dpi:.0f} dpi"
+    return [], None
+
+
+def build_blocks(pages, rendered, failed=()):
+    """Content blocks for the takeoff call, in file and page order.
+    rendered: {n: (images, shown)}; failed: page numbers that couldn't be rendered."""
+    blocks, not_shown = [], []
+    text_left = MAX_TEXT_TOTAL
+    for n, p in enumerate(pages):
+        label = _label(p)
+        text = p["text"][:max(0, text_left)]
+        text_left -= len(text)
+        images, shown = rendered.get(n) or ([], None)
         if not images:
+            why = "too heavy to render within the memory limit" if n in failed else "too many sheets"
             not_shown.append(label)
-            p["shown"] = "not shown (too many sheets)"
+            p["shown"] = f"not shown ({why})"
             if text:
-                blocks.append({"type": "text", "text": _caption(p, "Not shown as an image (too many sheets). "
+                blocks.append({"type": "text", "text": _caption(p, f"Not shown as an image ({why}). "
                                                                   "Its text layer:\n" + text)})
             continue
+        p["shown"] = shown
         header = (f"Kind guessed from its text: {p['kind']}. "
                   + ("Text layer (from the PDF itself; exact):\n" + text if text else "No text layer (scanned)."))
         blocks.append({"type": "text", "text": _caption(p, header)})
         for caption, media, data in images:
-            total_bytes += len(data)
             blocks.append({"type": "text", "text": caption})
             blocks.append({"type": "image", "source": {"type": "base64", "media_type": media,
                                                        "data": base64.b64encode(data).decode("ascii")}})
+    return blocks, not_shown
+
+
+def plan_images(docs):
+    """In-process version (tests and local use): docs [{name, pdf}] with open
+    pypdfium2 documents. Returns (pages, blocks, not_shown)."""
+    pages = []
+    for fi, d in enumerate(docs):
+        ps, cut = scan_pages(d["pdf"], d["name"], fi)
+        pages += ps
+        if cut:
+            d["cut_pages"] = cut
+    plan_layout(pages)
+    rendered, total = {}, 0
+    for n, p in enumerate(pages):
+        if p["plan"][0] == "skip":
+            continue
+        tile_budget, room = _budgets(pages, n, total)
+        page = docs[p["fi"]]["pdf"][p["index"]]
+        try:
+            images, shown = render_page(page, p, tile_budget, room)
+        finally:
+            page.close()
+        rendered[n] = (images, shown)
+        total += sum(len(d) for _, _, d in images)
+    blocks, not_shown = build_blocks(pages, rendered)
     return pages, blocks, not_shown
 
+
+# ── The child process ────────────────────────────────────────────────────────
+
+def _cap_own_memory():
+    """Child only: hard cap on address space, so one huge allocation fails here."""
+    try:
+        import resource
+        cap = CHILD_AS_MB * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+    except Exception:
+        pass
+
+
+def _child(cmd, job_path):
+    _cap_own_memory()
+    import pypdfium2 as pdfium
+    with open(job_path) as fh:
+        job = json.load(fh)
+    if cmd == "scan":                                   # one file
+        pdf = pdfium.PdfDocument(job["path"])
+        try:
+            sizes = [list(pdf.get_page_size(i)) for i in range(min(len(pdf), 5))]
+            pages, cut = scan_pages(pdf, job["name"], job["fi"])
+            out = {"pages_total": len(pdf), "sizes": sizes, "pages": pages, "cut": cut}
+        finally:
+            pdf.close()
+        with open(job["out"], "w") as fh:
+            json.dump(out, fh)
+        return 0
+    if cmd == "render":                                 # pages from job["start"] on
+        pages, total, docs = job["pages"], job["total"], {}
+        with open(job["out"], "a") as man:
+            try:
+                for n in range(job["start"], len(pages)):
+                    p = pages[n]
+                    rec = {"n": n, "images": []}
+                    if p["plan"][0] != "skip":
+                        fi = p["fi"]
+                        if fi not in docs:
+                            for d in docs.values():     # one file open at a time
+                                d.close()
+                            docs = {fi: pdfium.PdfDocument(job["files"][fi])}
+                        tile_budget, room = _budgets(pages, n, total)
+                        page = docs[fi][p["index"]]
+                        try:
+                            images, shown = render_page(page, p, tile_budget, room)
+                        finally:
+                            page.close()
+                        rec["shown"] = shown
+                        for k, (caption, media, data) in enumerate(images):
+                            path = os.path.join(job["dir"], f"img_{n}_{k}.{media.split('/')[1]}")
+                            with open(path, "wb") as fh:
+                                fh.write(data)
+                            rec["images"].append({"caption": caption, "media": media, "path": path,
+                                                  "size": len(data)})
+                            total += len(data)
+                        del images
+                    man.write(json.dumps(rec) + "\n")
+                    man.flush()
+            finally:
+                for d in docs.values():
+                    d.close()
+        return 0
+    return 2
+
+
+def _rss_mb(pid):
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _run_child(cmd, job, tmpdir, timeout=CHILD_TIMEOUT):
+    """Run one child step. (ok, reason, peak_mb). The child is killed if its
+    memory passes CHILD_RSS_MB or it runs past the timeout."""
+    import subprocess
+    import sys
+    job_path = os.path.join(tmpdir, f"job_{cmd}_{time.time_ns()}.json")
+    with open(job_path, "w") as fh:
+        json.dump(job, fh)
+    err_path = job_path + ".err"
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(err_path, "w") as err:
+        proc = subprocess.Popen([sys.executable, os.path.join(here, "ballpark_plans.py"), cmd, job_path],
+                                cwd=here, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
+    deadline, peak, reason = time.time() + timeout, 0.0, None
+    while proc.poll() is None:
+        rss = _rss_mb(proc.pid)
+        peak = max(peak, rss)
+        if rss > CHILD_RSS_MB:
+            reason = f"it needed more than {CHILD_RSS_MB} MB of memory"
+        elif time.time() > deadline:
+            reason = f"it took longer than {timeout // 60} minutes"
+        if reason:
+            proc.kill()
+            proc.wait()
+            return False, reason, peak
+        time.sleep(0.05)
+    if proc.returncode != 0:
+        try:
+            with open(err_path) as fh:
+                tail = fh.read()[-300:]
+        except OSError:
+            tail = ""
+        if proc.returncode < 0 or "MemoryError" in tail or "bad_alloc" in tail or "Cannot allocate" in tail:
+            return False, f"it ran out of its {CHILD_AS_MB} MB memory allowance", peak
+        return False, f"the PDF reader failed ({tail.strip().splitlines()[-1] if tail.strip() else proc.returncode})", peak
+    return True, None, peak
+
+
+def _render_in_children(paths, pages, tmpdir, warnings, stats):
+    """Render every planned page in a capped child. A page that kills the child
+    is marked failed and the child restarts on the next page."""
+    rendered, failed = {}, set()
+    n0, total, restarts = 0, 0, 0
+    while n0 < len(pages):
+        manifest = os.path.join(tmpdir, f"render_{restarts}.jsonl")
+        ok, reason, peak = _run_child("render", {"files": paths, "pages": pages, "start": n0, "total": total,
+                                                  "out": manifest, "dir": tmpdir}, tmpdir)
+        stats["peak_mb"] = max(stats.get("peak_mb", 0), peak)
+        last = n0 - 1
+        try:
+            with open(manifest) as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                break                                   # cut off mid-line when the child died
+            imgs = []
+            for im in rec["images"]:
+                with open(im["path"], "rb") as fh:
+                    imgs.append((im["caption"], im["media"], fh.read()))
+                os.remove(im["path"])
+            rendered[rec["n"]] = (imgs, rec.get("shown"))
+            total += sum(len(d) for _, _, d in imgs)
+            last = rec["n"]
+        if ok and last >= len(pages) - 1:
+            break
+        bad = last + 1
+        failed.add(bad)
+        warnings.append(f"Plans: {_label(pages[bad])} couldn't be turned into an image because {reason or 'the reader stopped'}; "
+                        "only its text was used. Check that sheet by hand.")
+        n0 = bad + 1
+        restarts += 1
+        if restarts >= MAX_CHILD_RESTARTS and n0 < len(pages):
+            rest = [k for k in range(n0, len(pages)) if pages[k]["plan"][0] != "skip"]
+            failed.update(rest)
+            if rest:
+                warnings.append(f"Plans: stopped rendering after {restarts} sheets failed; the last {len(rest)} "
+                                "sheet(s) went in as text only.")
+            break
+    return rendered, failed
+
+
+def download_to(url, path, limit=MAX_FILE_BYTES):
+    """Stream a file to disk (never all in memory)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "occ-estimator"})
+    got = 0
+    with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as r, open(path, "wb") as fh:
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > limit:
+                raise PlanError("file is too large")
+            fh.write(chunk)
+    return got
 
 # ── The takeoff call ─────────────────────────────────────────────────────────
 
@@ -564,11 +801,10 @@ def _empty(note=None, **extra):
 
 def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=None):
     """Read the job's plans. Never raises: problems go to warnings and the
-    result says used=False."""
+    result says used=False. PDFs are streamed to a temp folder and every pdfium
+    step runs in a memory-capped child process, one at a time per server."""
     if not enabled():
         return _empty("Plan reading is switched off (BALLPARK_PLANS=off).")
-    import pypdfium2 as pdfium
-
     try:
         files = job_files(jobtread_query, job_id)
     except Exception as e:
@@ -578,48 +814,56 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
     if not chosen:
         return _empty("No plan PDFs on the job.", skipped=skipped)
 
-    docs, used_files = [], []
-    try:
+    stats = {}
+    with _CHILD_LOCK, tempfile.TemporaryDirectory(prefix="plans_") as tmpdir:
+        paths, pages, used_files = [], [], []
         for f in chosen:
+            name = f.get("name")
+            path = os.path.join(tmpdir, f"file_{len(paths)}.pdf")
             try:
-                data = (download_fn or download)(f["url"])
+                if download_fn:
+                    with open(path, "wb") as fh:
+                        fh.write(download_fn(f["url"]))
+                else:
+                    download_to(f["url"], path)
             except Exception as e:
-                warnings.append(f"Couldn't download plan file '{f.get('name')}': {e}")
+                warnings.append(f"Couldn't download plan file '{name}': {e}")
                 continue
-            try:
-                pdf = pdfium.PdfDocument(data)
-            except Exception as e:
-                warnings.append(f"Couldn't open '{f.get('name')}' as a PDF: {e}")
+            out = os.path.join(tmpdir, f"scan_{len(paths)}.json")
+            ok, reason, peak = _run_child("scan", {"path": path, "name": name, "fi": len(paths), "out": out}, tmpdir)
+            stats["peak_mb"] = max(stats.get("peak_mb", 0), peak)
+            if not ok:
+                warnings.append(f"Couldn't open '{name}' as a PDF: {reason}.")
                 continue
-            sizes = [pdf.get_page_size(i) for i in range(min(len(pdf), 5))]
-            if not any(plan_like(w, h) for w, h in sizes) and \
-                    not any(w in (f.get("name") or "").lower() for w in PLAN_NAME_WORDS):
-                skipped.append(f"{f.get('name')} (letter-size pages, not a plan set)")
-                pdf.close()
+            with open(out) as fh:
+                scan = json.load(fh)
+            if not any(plan_like(w, h) for w, h in scan["sizes"]) and \
+                    not any(w in (name or "").lower() for w in PLAN_NAME_WORDS):
+                skipped.append(f"{name} (letter-size pages, not a plan set)")
                 continue
-            docs.append({"name": f.get("name"), "pdf": pdf, "created": f.get("createdAt")})
-            used_files.append({"name": f.get("name"), "pages": len(pdf), "uploaded": f.get("createdAt")})
-        if not docs:
+            if scan["cut"]:
+                warnings.append(f"Plans: only the first {MAX_PAGES_PER_FILE} pages of '{name}' were read "
+                                f"({scan['cut']} more not read).")
+            paths.append(path)
+            pages += scan["pages"]
+            used_files.append({"name": name, "pages": scan["pages_total"], "uploaded": f.get("createdAt")})
+        if not pages:
             return _empty("No readable plan PDFs on the job.", skipped=skipped)
-
-        pages, blocks, not_shown = plan_images(docs)
-        for d in docs:
-            if d.get("cut_pages"):
-                warnings.append(f"Plans: only the first {MAX_PAGES_PER_FILE} pages of '{d['name']}' were read "
-                                f"({d['cut_pages']} more not read).")
-    finally:
-        for d in docs:
-            try:
-                d["pdf"].close()
-            except Exception:
-                pass
+        plan_layout(pages)
+        rendered, failed = _render_in_children(paths, pages, tmpdir, warnings, stats)
+    blocks, not_shown = build_blocks(pages, rendered, failed)
+    rendered = None
 
     page_list = [{"file": p["file"], "page": p["page"], "sheet": p.get("sheet"), "kind": p["kind"],
                   "size_in": f"{p['w_in']:.0f}x{p['h_in']:.0f}", "scales": [s for s, _ in p.get("scales") or []],
                   "shown": p.get("shown") or "not shown"} for p in pages]
-    if not_shown:
-        warnings.append(f"Plans: {len(not_shown)} sheet(s) weren't shown as images (too many sheets): "
-                        + ", ".join(not_shown[:8]) + ("..." if len(not_shown) > 8 else ""))
+    too_many = [p for p in pages if "too many sheets" in (p.get("shown") or "")]
+    if too_many:
+        warnings.append(f"Plans: {len(too_many)} sheet(s) weren't shown as images (too many sheets): "
+                        + ", ".join(_label(p) for p in too_many[:8]) + ("..." if len(too_many) > 8 else ""))
+    if not any(b["type"] == "image" for b in blocks) and not any(p["text"] for p in pages):
+        warnings.append("Plans: no sheet could be read (no images and no text). The budget was built without them.")
+        return _empty("nothing readable", files=used_files, skipped=skipped, pages=page_list, not_shown=not_shown)
     try:
         text, stop, usage, served = (call_fn or call_takeoff)(blocks)
         if stop == "max_tokens":
@@ -628,6 +872,8 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
     except Exception as e:
         warnings.append(f"The plans were found but couldn't be read: {e}. The budget was built without them.")
         return _empty("takeoff failed", files=used_files, skipped=skipped, pages=page_list, not_shown=not_shown)
+    finally:
+        blocks = None
     try:
         cost = qp.run_cost(usage, served)
     except Exception:
@@ -635,8 +881,8 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
     flags = check(takeoff)
     warnings.extend(flags)
     return {"used": True, "files": used_files, "skipped": skipped, "pages": page_list, "not_shown": not_shown,
-            "takeoff": takeoff, "flags": flags, "cost_usd": cost, "model": served, "note": None}
-
+            "takeoff": takeoff, "flags": flags, "cost_usd": cost, "model": served, "note": None,
+            "reader_peak_mb": round(stats.get("peak_mb", 0))}
 
 def scope_text(plans):
     """The takeoff as a block for the scope extraction (ballpark_scope)."""
@@ -655,3 +901,9 @@ def scope_text(plans):
         lines.append("CHECKS ON THE TAKEOFF (code-run; treat flagged values as estimates and ask about them):\n"
                      + "\n".join(f"- {f}" for f in flags))
     return "\n".join(lines)
+
+
+if __name__ == "__main__":          # the capped child process (see _run_child)
+    import sys
+    sys.exit(_child(sys.argv[1], sys.argv[2]))
+

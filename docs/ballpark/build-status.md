@@ -686,3 +686,17 @@ New `ballpark_plans.py`, called from `ballpark_inputs.gather` (status step "read
   includes the takeoff (`plans_cost_usd` on the reply).
 - Any failure (download, PDF, Claude) becomes a warning and the run goes on without plans.
   `BALLPARK_PLANS=off` on Render switches it off.
+
+### Dec 17 (later): plan reading ran the 512 MB server out of memory
+Both La Grace dry runs crashed occ-estimator (Render's memory-limit email, 3:06 PM ET); Render restarted it
+and the run showed "stopped". Fix (`fix/plans-memory-cap`):
+- PDFs stream to a temp folder; the web process never holds them or opens them with pdfium.
+- Every pdfium step (scan text, render) runs in a child process (`python ballpark_plans.py scan|render`),
+  one page at a time, each page closed before the next, one file open at a time, one reader per server.
+- The child is killed past 180 MB real memory (`BALLPARK_PLANS_CHILD_MB`) and can't reserve over 400 MB
+  address space (`BALLPARK_PLANS_CHILD_AS_MB`), so a giant embedded photo fails inside the child.
+- A page that kills the child goes in as text only, with a warning naming the sheet; the child restarts
+  on the next page (at most 4 restarts, then the rest go in as text). The run never stops for it.
+- Measured locally: a 6-sheet dense 36x24 set peaks at about 50 MB in the child; a sheet with a
+  14000x9000 photo peaks under 100 MB (pdfium drops the oversize image under the cap). Web process stays
+  under 50 MB while reading.

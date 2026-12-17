@@ -132,6 +132,58 @@ class Rendering(unittest.TestCase):
         self.assertTrue(all(p.get("shown") for p in pages))
         self.assertEqual(not_shown, [])
 
+    def test_heavy_page_kills_only_the_child_and_goes_in_as_text(self):
+        """A page that blows the memory cap is dropped to text; the rest still render."""
+        import tempfile
+        pdf_bytes = make_plan_pdf([(36, 24, ["FIRST FLOOR PLAN", f"A1.{i}"]) for i in range(3)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "p.pdf")
+            with open(path, "wb") as fh:
+                fh.write(pdf_bytes)
+            out = os.path.join(tmp, "scan.json")
+            ok, _, _ = plans._run_child("scan", {"path": path, "name": "p.pdf", "fi": 0, "out": out}, tmp)
+            self.assertTrue(ok)
+            with open(out) as fh:
+                pages = json.load(fh)["pages"]
+            plans.plan_layout(pages)
+            real = plans._run_child
+            calls = []
+
+            def flaky(cmd, job, tmpdir, timeout=60):
+                calls.append(job["start"])
+                result = real(cmd, job, tmpdir, timeout)
+                if job["start"] == 0:            # the child "dies" on page 2, after page 1 was written
+                    with open(job["out"]) as fh:
+                        first = fh.read().splitlines()[0]
+                    with open(job["out"], "w") as fh:
+                        fh.write(first + "\n" + '{"n": 1, "ima')
+                    return False, "it needed more than 180 MB of memory", 190.0
+                return result
+            warnings, stats = [], {}
+            with mock.patch.object(plans, "_run_child", flaky):
+                rendered, failed = plans._render_in_children([path], pages, tmp, warnings, stats)
+        self.assertEqual(failed, {1})
+        self.assertEqual(calls, [0, 2])
+        self.assertTrue(rendered[0][0] and rendered[2][0])
+        self.assertIn("A1.1", warnings[0])
+        self.assertIn("only its text was used", warnings[0])
+        blocks, not_shown = plans.build_blocks(pages, rendered, failed)
+        self.assertEqual(len(not_shown), 1)
+        self.assertIn("too heavy to render", pages[1]["shown"])
+
+    def test_child_over_memory_cap_is_killed(self):
+        import tempfile
+        pdf_bytes = make_plan_pdf([(36, 24, ["FLOOR PLAN", "A1.1"])])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "p.pdf")
+            with open(path, "wb") as fh:
+                fh.write(pdf_bytes)
+            with mock.patch.object(plans, "CHILD_RSS_MB", 1):
+                ok, reason, _ = plans._run_child("scan", {"path": path, "name": "p", "fi": 0,
+                                                          "out": os.path.join(tmp, "o.json")}, tmp)
+        self.assertFalse(ok)
+        self.assertIn("more than 1 MB", reason)
+
     def test_read_for_job_end_to_end(self):
         pdf_bytes = make_plan_pdf([(24, 18, ["FIRST FLOOR PLAN", "SCALE: 1/4\" = 1'-0\"", "A1.1"])])
         q = lambda query: {"job": {"files": {"nodes": [
