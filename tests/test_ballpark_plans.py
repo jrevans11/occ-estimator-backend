@@ -164,7 +164,7 @@ class Rendering(unittest.TestCase):
         self.assertEqual(calls, [0, 2])
         self.assertTrue(rendered[0][0] and rendered[2][0])
         self.assertIn("A1.1", warnings[0])
-        self.assertIn("only its text was used", warnings[0])
+        self.assertIn("sent to Claude as the PDF page itself", warnings[0])
         blocks, not_shown = plans.build_blocks(pages, rendered, failed)
         self.assertEqual(len(not_shown), 1)
         self.assertIn("too heavy to render", pages[1]["shown"])
@@ -284,6 +284,37 @@ class LargeFiles(unittest.TestCase):
         shown = {p["page"]: p["shown"] for p in out["pages"]}
         self.assertEqual(shown[2], "sent as PDF (too heavy to render here)")
         self.assertNotIn("Plans.pdf p.2", out["not_shown"])
+
+    def test_sheet_too_heavy_to_render_goes_in_as_a_pdf_cut(self):
+        pdf_bytes = make_plan_pdf([(36, 24, ["SITE PLAN", f"A1.0{i}"]) for i in range(3)])
+        real = plans._run_child
+
+        def flaky(cmd, job, tmpdir, timeout=60):
+            result = real(cmd, job, tmpdir, timeout)
+            if cmd == "render" and job["start"] == 0:     # dies on page 1 before writing anything
+                open(job["out"], "w").close()
+                return False, "it needed more than 300 MB of memory", 310.0
+            return result
+        uploaded, seen = [], {}
+
+        def fake_upload(path, name):
+            from pypdf import PdfReader
+            uploaded.append(len(PdfReader(path).pages))
+            return "file_r"
+
+        def fake_call(blocks):
+            seen["docs"] = sum(1 for b in blocks if b["type"] == "document")
+            seen["images"] = sum(1 for b in blocks if b["type"] == "image")
+            return json.dumps({"rooms": []}), "end_turn", {"input_tokens": 10, "output_tokens": 10}, "claude-opus-5-5"
+        warnings = []
+        with mock.patch.object(plans, "_run_child", flaky):
+            out = plans.read_for_job("J", self._job("Plans.pdf", pdf_bytes), warnings,
+                                     download_fn=lambda url: pdf_bytes, call_fn=fake_call,
+                                     upload_fn=fake_upload, delete_fn=lambda f: None)
+        self.assertEqual(uploaded, [1])
+        self.assertEqual(seen["docs"], 1)
+        self.assertGreater(seen["images"], 0)
+        self.assertEqual({p["page"]: p["shown"] for p in out["pages"]}[1], "sent as PDF (too heavy to render here)")
 
     def test_file_that_wont_open_goes_in_whole(self):
         pdf_bytes = make_plan_pdf([(36, 24, ["COVER", "A0.0"])])

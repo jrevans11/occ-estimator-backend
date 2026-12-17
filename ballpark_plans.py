@@ -630,7 +630,7 @@ def _render_in_children(paths, pages, tmpdir, warnings, stats):
         bad = last + 1
         failed.add(bad)
         warnings.append(f"Plans: {_label(pages[bad])} couldn't be turned into an image because {reason or 'the reader stopped'}; "
-                        "only its text was used. Check that sheet by hand.")
+                        "it was sent to Claude as the PDF page itself.")
         n0 = bad + 1
         restarts += 1
         if restarts >= MAX_CHILD_RESTARTS and n0 < len(pages):
@@ -638,7 +638,7 @@ def _render_in_children(paths, pages, tmpdir, warnings, stats):
             failed.update(rest)
             if rest:
                 warnings.append(f"Plans: stopped rendering after {restarts} sheets failed; the last {len(rest)} "
-                                "sheet(s) went in as text only.")
+                                "sheet(s) were sent to Claude as the PDF itself.")
             break
     return rendered, failed
 
@@ -1066,6 +1066,17 @@ def read_for_job(job_id, jobtread_query, warnings, download_fn=None, call_fn=Non
             return _empty("No readable plan PDFs on the job.", skipped=skipped)
         plan_layout(pages)
         rendered, failed = _render_in_children(paths, pages, tmpdir, warnings, stats) if pages else ({}, set())
+        for n in sorted(failed):            # too heavy to render: send those sheets as the PDF too
+            p = pages[n]
+            h = next((h for h in heavy if h["fi"] == p["fi"]), None)
+            if h is None:
+                h = {"path": paths[p["fi"]], "name": p["file"], "fi": p["fi"], "pages": []}
+                heavy.append(h)
+            if p["index"] not in h["pages"]:
+                h["pages"].append(p["index"])
+        for h in heavy:
+            if h["pages"]:
+                h["pages"].sort()
         doc_blocks, file_ids, sent = pdf_fallback_blocks(heavy, tmpdir, warnings, stats, upload_fn)
         for p in pages:
             if (p["fi"], p["index"]) in sent:
