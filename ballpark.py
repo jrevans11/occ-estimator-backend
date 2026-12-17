@@ -34,6 +34,7 @@ import threading
 import traceback
 from datetime import date, datetime, timedelta, timezone
 
+import ballpark_apply
 import ballpark_compare
 import ballpark_inputs as inputs
 import ballpark_pricing as bp
@@ -90,7 +91,7 @@ def public(run):
     if not run:
         return None
     out = {k: run.get(k) for k in ("state", "step", "error", "dry_run", "compare", "from_read", "started_at",
-                                   "updated_at", "job")}
+                                   "updated_at", "job", "apply")}
     res = run.get("result")
     if res:
         out["result"] = res
@@ -313,7 +314,8 @@ def _process(run, form, jobtread_query, org_id, prepared=None):
         if prepared:
             run["result"]["intake_changes"] = reply.get("intake_changes") or []
         if dry:
-            run["result"].update({"summary": text, "scope": reply["scope"], "budget": result})
+            run["result"].update({"summary": text, "scope": reply["scope"], "budget": result,
+                                  "confidence": reply.get("confidence")})
             if run.get("compare"):
                 step("reading the current budget")
                 existing = ballpark_compare.existing_budget(jobtread_query, job["id"])
@@ -423,6 +425,83 @@ def guided_inputs(job, payload):
     return ballpark_read.summary_context(read), reply
 
 
+# ── Replace phases after a compare (Jason, Dec 17 2026) ─────────────────────
+
+def _compare_run(payload, jobtread_query, org_id):
+    job_ref = str(payload.get("job") or "").strip()
+    try:
+        job = inputs.find_job(job_ref, jobtread_query, org_id)
+    except inputs.InputError as e:
+        raise BallparkError(str(e), e.status)
+    run = _load(job["id"])
+    if not run or not run.get("compare") or run.get("state") != "done" or not (run.get("result") or {}).get("budget"):
+        raise BallparkError("Run the compare preview on this job first.", 409)
+    if str(payload.get("run_started_at") or "") != run.get("started_at"):
+        raise BallparkError("A newer ballpark run replaced the one on screen. Reload the page and review again.", 409)
+    return job, run
+
+
+def apply(payload, jobtread_query, org_id, start_thread=None):
+    """Review (confirm false) or carry out (confirm true) a swap of budget
+    phases for the tool's version. See ballpark_apply.py."""
+    job, run = _compare_run(payload, jobtread_query, org_id)
+    phases = payload.get("phases") or []
+    if not isinstance(phases, list):
+        raise BallparkError("phases must be a list of phase numbers.")
+    if (run.get("apply") or {}).get("state") == "running":
+        raise BallparkError("A replacement is already running on this job.", 409)
+    items = ballpark_compare.fetch_items(jobtread_query, job["id"], ballpark_apply.APPLY_NODES)
+    try:
+        plan = ballpark_apply.make_plan(run, items, phases)
+    except ballpark_apply.ApplyError as e:
+        raise BallparkError(str(e), e.status)
+    if not payload.get("confirm"):
+        return 200, {"ok": True, "plan": plan}
+    if payload.get("token") != plan["token"]:
+        raise BallparkError("The budget changed since you reviewed it. Review the replacement again.", 409)
+    with _running_lock:
+        if job["id"] in _running:
+            raise BallparkError(f"A ballpark run is already going on job {job.get('number')}.", 409)
+        _running.add(job["id"])
+    run["apply"] = {"state": "running", "step": "starting", "error": None, "started_at": _now(),
+                    "phases": [p["name"] for p in plan["phases"]]}
+    _save(run)
+    (start_thread or _start_thread)(_apply_process, run, plan, items, jobtread_query, org_id)
+    return 202, {"ok": True, "message": "Replacing the chosen phases. The old lines are backed up on the job first.",
+                 "run": public(run)}
+
+
+def _apply_process(run, plan, items, jobtread_query, org_id):
+    job, state = run["job"], run["apply"]
+
+    def step(name):
+        state["step"] = name
+        _save(run)
+        print(f"Ballpark apply job {job.get('number')}: {name}")
+
+    try:
+        summary = ballpark_apply.swap(jobtread_query, org_id, job, run, plan, items, write_budget, write_daily_log,
+                                      step=step)
+        state.update({"state": "done", "step": "done", "summary": summary})
+        _save(run)
+    except Exception as e:
+        print(f"Ballpark apply job {job.get('number')} failed: {e}\n{traceback.format_exc()}")
+        msg = str(e)
+        if state.get("step") in ("writing the tool's lines", "removing the old lines"):
+            msg += (" The job's budget may be part way through the swap. The old lines are in the backup on the "
+                    "job; check the budget before trying again.")
+        state.update({"state": "failed", "error": msg})
+        _save(run)
+        try:
+            write_daily_log(jobtread_query, job["id"], f"{FAILED_MARKER} {_now()} - replacing budget phases with "
+                            f"the ballpark tool's version stopped at '{state.get('step')}': {msg}")
+        except Exception as e2:
+            print(f"Ballpark apply job {job.get('number')}: could not record the failure: {e2}")
+    finally:
+        with _running_lock:
+            _running.discard(job["id"])
+
+
 def _start_thread(fn, *args):
     t = threading.Thread(target=fn, args=args, daemon=True)
     t.start()
@@ -465,6 +544,8 @@ def handle_post(path, body, headers, jobtread_query, org_id, start_thread=None):
             return start(payload, jobtread_query, org_id, start_thread)
         if path == "/ballpark/status":
             return status(payload, jobtread_query, org_id)
+        if path == "/ballpark/apply":
+            return apply(payload, jobtread_query, org_id, start_thread)
         if path == "/ballpark/read":
             return ballpark_read.start(payload, jobtread_query, org_id, start_thread)
         if path == "/ballpark/read/status":

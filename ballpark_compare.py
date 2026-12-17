@@ -48,14 +48,24 @@ def _top_group(group):
     return top
 
 
-def existing_budget(jobtread_query, job_id, max_pages=20):
-    """The job's budget lines (not estimate copies), totalled by phase."""
+ITEM_NODES = {"id": {}, "name": {}, "cost": {}, "price": {}, "costCode": {"number": {}},
+              "documentCostItems": {"$": {"size": 10}, "nodes": {"document": {"type": {}, "status": {},
+                                                                              "fullName": {}}}},
+              "timeEntries": {"count": {}}}
+
+
+def _group_nodes(depth=4):
     group = {"id": {}, "name": {}}
     g = group
-    for _ in range(4):
+    for _ in range(depth):
         g["parentCostGroup"] = {"id": {}, "name": {}}
         g = g["parentCostGroup"]
-    nodes = {"id": {}, "name": {}, "cost": {}, "price": {}, "costCode": {"number": {}}, "costGroup": group}
+    return group
+
+
+def fetch_items(jobtread_query, job_id, extra_nodes=None, max_pages=20):
+    """The job's budget lines (not estimate copies), with their group chain."""
+    nodes = dict(ITEM_NODES, costGroup=_group_nodes(), **(extra_nodes or {}))
     items, page = [], None
     for _ in range(max_pages):
         args = {"size": 100, "where": [["document", "id"], None]}
@@ -67,15 +77,48 @@ def existing_budget(jobtread_query, job_id, max_pages=20):
         page = conn.get("nextPage")
         if not page:
             break
-    return summarize(items)
+    return items
+
+
+def existing_budget(jobtread_query, job_id, max_pages=20):
+    """The job's budget lines, totalled by phase."""
+    return summarize(fetch_items(jobtread_query, job_id, max_pages=max_pages))
+
+
+def phase_of(item):
+    """The phase a budget line belongs to: its top group's number, else its
+    cost code, else OTHER."""
+    top = _top_group(item.get("costGroup"))
+    return phase_for(top.get("name")) or phase_for((item.get("costCode") or {}).get("number")) or OTHER
+
+
+def lock_reason(item):
+    """Why a budget line must not be replaced: it's on an approved estimate,
+    an invoice, a PO or bill, or has time logged against it. None if free."""
+    for dci in ((item.get("documentCostItems") or {}).get("nodes") or []):
+        doc = dci.get("document") or {}
+        kind, status, name = doc.get("type") or "", doc.get("status") or "", doc.get("fullName") or "a document"
+        if kind.startswith("vendor"):
+            return f"on {name} (purchase order or bill)"
+        if kind == "customerInvoice":
+            return f"on invoice {name}"
+        if kind == "customerOrder" and status == "approved":
+            return f"on approved estimate {name}"
+    if ((item.get("timeEntries") or {}).get("count") or 0) > 0:
+        return "has time logged against it"
+    return None
 
 
 def summarize(items):
     phases = {}
     for it in items:
         top = _top_group(it.get("costGroup"))
-        number = phase_for(top.get("name")) or phase_for((it.get("costCode") or {}).get("number")) or OTHER
-        ph = phases.setdefault(number, {"cost": 0.0, "price": 0.0, "lines": 0, "small_lines": 0, "groups": []})
+        number = phase_of(it)
+        ph = phases.setdefault(number, {"cost": 0.0, "price": 0.0, "lines": 0, "small_lines": 0, "groups": [],
+                                        "locked": None})
+        why = lock_reason(it)
+        if why and not ph["locked"]:
+            ph["locked"] = f"{it.get('name') or 'A line'} is {why}"
         cost, price = float(it.get("cost") or 0), float(it.get("price") or 0)
         ph["cost"] += cost
         ph["price"] += price
@@ -138,6 +181,8 @@ def compare(result, existing):
             "difference": round(budget_price - tool_price, 2),
             "budget_lines": b.get("lines", 0), "small_lines": b.get("small_lines", 0),
             "flag": f, "flag_text": FLAG_TEXT[f],
+            "locked": b.get("locked"),
+            "replaceable": bool(t.get("lines")) and not b.get("locked") and n != OTHER,
         })
     gaps = [r for r in rows if r["flag"] in ("missing", "low")]
     return {
