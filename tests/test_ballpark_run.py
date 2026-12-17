@@ -26,8 +26,9 @@ JOB = {"id": "JOB1", "number": "00999", "name": "Test Renovation", "companycamId
 
 
 class FakeJobTread:
-    def __init__(self, budget_groups=0, job=None, fail_on=None):
+    def __init__(self, budget_groups=0, job=None, fail_on=None, budget_items=None):
         self.budget_groups = budget_groups
+        self.budget_items = budget_items or []
         self.job = job or JOB
         self.calls = []
         self.fail_on = fail_on
@@ -43,6 +44,8 @@ class FakeJobTread:
                 nodes = [{"id": f"G{i}", "document": None} for i in range(self.budget_groups)]
                 nodes.append({"id": "D1", "document": {"id": "DOC"}})
                 return {"job": {"costGroups": {"nodes": nodes, "nextPage": None}}}
+            if "costItems" in q["job"]:
+                return {"job": {"costItems": {"nodes": self.budget_items, "nextPage": None}}}
             return {"job": self.job}
         if key == "organization":
             return {"organization": {"jobs": {"nodes": [self.job]}}}
@@ -102,12 +105,32 @@ class RunTests(unittest.TestCase):
         status, body = self.post(FakeJobTread(), key="wrong")
         self.assertEqual(status, 401)
 
-    def test_refuses_job_with_budget(self):
-        jt = FakeJobTread(budget_groups=1)
-        status, body = self.post(jt)
-        self.assertEqual(status, 409)
-        self.assertIn("already has a budget", body["error"])
-        self.assertEqual(jt.mutations("createCostGroup"), [])
+    def test_job_with_budget_runs_as_a_compare_preview(self):
+        items = [
+            {"name": "Framing Labor", "cost": 1000, "price": 1280, "costCode": {"number": "3100"},
+             "costGroup": {"name": "3100 Rough Structure", "parentCostGroup": None}},
+            {"name": "Site Work", "cost": 100, "price": 128, "costCode": {"number": "1000"},
+             "costGroup": {"name": "Sub", "parentCostGroup": {"name": "1300 Preliminary Construction",
+                                                               "parentCostGroup": None}}},
+            {"name": "Chimney", "cost": 9000, "price": 11520, "costCode": {"number": "4200"},
+             "costGroup": {"name": "Fireplace", "parentCostGroup": None}},
+        ]
+        jt = FakeJobTread(budget_groups=1, budget_items=items)
+        status, body = self.post(jt)                       # not asked as a dry run
+        self.assertEqual(status, 202)
+        self.assertIn("already has a budget", body["message"])
+        self.assertTrue(body["run"]["dry_run"])
+        for name in ("createDailyLog", "createCostGroup", "createCostItem", "createTask"):
+            self.assertEqual(jt.mutations(name), [], name)
+        s, b = self.post(jt, "/ballpark/status", {"job": "00999"})
+        self.assertTrue(b["run"]["compare"])
+        cmp = b["run"]["result"]["compare"]
+        rows = {r["number"]: r for r in cmp["rows"]}
+        self.assertEqual(rows["3100"]["budget_price"], 1280)
+        self.assertEqual(rows["1300"]["budget_price"], 128)       # nested group counts under its top group
+        self.assertEqual(rows["4200"]["budget_price"], 11520)     # "Fireplace" falls back to the cost code
+        self.assertEqual(cmp["budget_price"], 1280 + 128 + 11520)
+        self.assertEqual(cmp["budget_lines"], 3)
 
     def test_estimate_document_groups_dont_count(self):
         self.assertEqual(ballpark_inputs.budget_group_count(FakeJobTread(), "JOB1"), 0)

@@ -34,6 +34,7 @@ import threading
 import traceback
 from datetime import date, datetime, timedelta, timezone
 
+import ballpark_compare
 import ballpark_inputs as inputs
 import ballpark_pricing as bp
 import ballpark_questions
@@ -88,8 +89,8 @@ def _load(job_id):
 def public(run):
     if not run:
         return None
-    out = {k: run.get(k) for k in ("state", "step", "error", "dry_run", "from_read", "started_at", "updated_at",
-                                   "job")}
+    out = {k: run.get(k) for k in ("state", "step", "error", "dry_run", "compare", "from_read", "started_at",
+                                   "updated_at", "job")}
     res = run.get("result")
     if res:
         out["result"] = res
@@ -313,6 +314,10 @@ def _process(run, form, jobtread_query, org_id, prepared=None):
             run["result"]["intake_changes"] = reply.get("intake_changes") or []
         if dry:
             run["result"].update({"summary": text, "scope": reply["scope"], "budget": result})
+            if run.get("compare"):
+                step("reading the current budget")
+                existing = ballpark_compare.existing_budget(jobtread_query, job["id"])
+                run["result"]["compare"] = ballpark_compare.compare(result, existing)
         else:
             step("writing the budget")
             if inputs.budget_group_count(jobtread_query, job["id"]):
@@ -343,7 +348,7 @@ def _process(run, form, jobtread_query, org_id, prepared=None):
                 reason += " Part of the budget may have been written; check the job's budget before re-running."
             elif run.get("step") == "writing the summary":
                 reason += (" The budget was written in full; only the written summary is missing. Don't re-run "
-                           "(it refuses a job that has a budget); review the budget as it is.")
+                           "(on a job with a budget it only previews); review the budget as it is.")
             try:
                 write_daily_log(jobtread_query, job["id"], reason)
                 create_todo(jobtread_query, job["id"], "Preliminary Ballpark run failed", reason)
@@ -370,9 +375,11 @@ def start(payload, jobtread_query, org_id, start_thread=None):
     except inputs.InputError as e:
         raise BallparkError(str(e), e.status)
     prepared = guided_inputs(job, payload) if payload.get("from_read") else None
-    if not dry and inputs.budget_group_count(jobtread_query, job["id"]):
-        raise BallparkError(f"Job {job.get('number')} already has a budget. The ballpark tool only builds a "
-                            "budget on a job with none, so nothing was changed.", 409)
+    # A job that already has a budget runs as a preview and is compared with
+    # that budget (Jason, Dec 17 2026). Nothing is written to the job.
+    compare = bool(inputs.budget_group_count(jobtread_query, job["id"]))
+    if compare:
+        dry = True
     with _running_lock:
         if job["id"] in _running:
             raise BallparkError(f"A ballpark run is already going on job {job.get('number')}.", 409)
@@ -381,11 +388,16 @@ def start(payload, jobtread_query, org_id, start_thread=None):
         _running.add(job["id"])
     run = {"job": {"id": job["id"], "number": job.get("number"), "name": job.get("name")},
            "state": "running", "step": "starting", "error": None, "dry_run": dry, "started_at": _now()}
+    if compare:
+        run["compare"] = True
     if prepared:
         run["from_read"] = True
     _save(run)
     (start_thread or _start_thread)(_process, run, form, jobtread_query, org_id, prepared)
-    msg = ("Dry run started. Nothing will be written to JobTread; check back here in a few minutes."
+    msg = (f"Job {job.get('number')} already has a budget, so this runs as a preview and compares the tool's "
+           "numbers with that budget, phase by phase. Nothing will be written to JobTread; check back here in a "
+           "few minutes." if compare else
+           "Dry run started. Nothing will be written to JobTread; check back here in a few minutes."
            if dry else "Started. The budget will appear on the job with a review to-do for Tyler when it's done "
                        "(usually a few minutes). No need to wait here or submit again.")
     return 202, {"ok": True, "message": msg, "run": public(run)}
